@@ -124,8 +124,7 @@ def _build_plain_report(doc, df, fc_df, fc_analysis, life_indices,
     run = p.add_run("💡 提示：")
     run.bold = True
     run.font.color.rgb = RGBColor.from_string(_TITLE_COLOR)
-    p.add_run("本报告基于 Open-Meteo GFS 数值预报自动生成，"
-              "如有重要决策建议，请同时参考国家气象部门权威预报。")
+    p.add_run("如需据此安排出行或生产，请同时参考气象部门的正式预报。")
 
 
 def _build_one_liner(df, fc_df, fc_analysis):

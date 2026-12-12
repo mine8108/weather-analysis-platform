@@ -18,7 +18,7 @@ export default function(component) {
     if (text !== undefined) node.textContent = String(text);
     return node;
   };
-  const icon = name => { const node = el('span', 'wc-icon', name); node.setAttribute('aria-hidden', 'true'); return node; };
+  const icon = name => { const node = el('span', 'wc-icon', component.icons?.[name] ?? name); node.setAttribute('aria-hidden', 'true'); return node; };
   const button = (label, symbol, fn, cls = 'wc-action') => {
     const b = el('button', cls); b.type = 'button';
     if (symbol) b.append(icon(symbol));
@@ -35,18 +35,18 @@ export default function(component) {
   const titleBar = el('div', 'wc-toolbar');
   const titleGroup = el('div', 'wc-title-group');
   titleGroup.append(el('h2', 'wc-title', data.expanded ? '城市天气墙' : '城市天气'));
-  titleGroup.append(el('span', 'wc-count', `${data.cards.length} 个关注城市`));
+  titleGroup.append(el('span', 'wc-count', data.suggested ? (data.expanded ? '推荐城市' : '点击星标关注城市') : `${data.cards.length} 个关注城市`));
   if (data.demo) titleGroup.append(el('span', 'wc-badge', '预览示例'));
   titleBar.append(titleGroup);
   let search = null;
-  if (data.expanded && data.cards.length) {
+  if (data.expanded && data.cards.length && !data.suggested) {
     const searchBox = el('label', 'wc-search'); searchBox.append(icon('search'));
     search = el('input'); search.type = 'search'; search.placeholder = '搜索已关注城市'; search.setAttribute('aria-label', '搜索已关注城市');
     searchBox.append(search); titleBar.append(searchBox);
   }
   if (data.expanded) {
     titleBar.append(button('管理城市', 'add_location_alt', () => emit('manage')));
-    titleBar.append(button('刷新', 'refresh', () => emit('refresh')));
+    if (!data.suggested && !data.offline) titleBar.append(button('刷新', 'refresh', () => emit('refresh')));
     titleBar.append(button('收起', 'expand_less', () => emit('toggle')));
   }
   root.append(titleBar);
@@ -56,19 +56,24 @@ export default function(component) {
   const closeDialog = () => { dialog.close(); dialogOpen = false; };
   dialog.addEventListener('close', () => { dialogOpen = false; }, {signal});
   dialog.addEventListener('cancel', () => { dialogOpen = false; }, {signal});
-  function openCity(city) {
+  function openCity(city, artwork) {
     stopAll(); dialogOpen = true; dialog.replaceChildren();
     let days = 7;
     const close = button('关闭', 'close', closeDialog, 'wc-dialog-close'); close.setAttribute('aria-label', '关闭城市预报确认');
     dialog.append(close);
     const header = el('div', 'wc-dialog-header');
-    const thumb = el('img', 'wc-dialog-thumb'); thumb.src = sceneUrl(city.scene); thumb.alt = ''; header.append(thumb);
+    const thumb = artwork ? artwork.cloneNode(true) : el('img');
+    thumb.classList.add('wc-dialog-thumb');
+    if (!artwork) { thumb.src = sceneUrl(city.scene); thumb.alt = ''; }
+    header.append(thumb);
     const info = el('div'); info.append(el('h2', 'wc-dialog-city', city.name));
     info.append(el('p', 'wc-dialog-description', city.coordinates));
     if (city.landmark) info.append(el('p', 'wc-dialog-landmark', `城市地标 · ${city.landmark.name}`));
-    info.append(el('p', 'wc-dialog-description', `${city.temperature}  ${city.condition}  ·  今日 ${city.high_low}`)); header.append(info);
+    if (city.loaded) info.append(el('p', 'wc-dialog-description', `${city.temperature}  ${city.condition}  ·  今日 ${city.high_low}`));
+    if (city.sample) info.append(el('p', 'wc-dialog-description', `${city.temperature}  ${city.condition}  ·  离线示例`));
+    header.append(info);
     dialog.append(header, el('h3', 'wc-dialog-question', `查看${city.name}未来几天的天气？`));
-    dialog.append(el('p', 'wc-dialog-description', '确认后打开数值预报，自动带入该城市的位置。'));
+    dialog.append(el('p', 'wc-dialog-description', data.offline ? '当前为离线预览，获取预报需要登录在线工作台。' : '确认后打开数值预报，自动带入该城市的位置。'));
     const periods = el('div', 'wc-periods'); periods.setAttribute('role', 'group'); periods.setAttribute('aria-label', '预报时段');
     const periodButtons = [];
     const dateText = el('div', 'wc-dialog-description');
@@ -94,20 +99,40 @@ export default function(component) {
     const card = el('button', 'wc-card' + (city.active ? ' active' : '')); card.type = 'button';
     card.dataset.scene = city.scene; card.dataset.night = String(!city.is_day); card.dataset.cityId = city.id; card.dataset.motion = 'static';
     card.setAttribute('aria-label', `${city.name}，${city.temperature}，${city.condition}。查看城市预报`);
-    card.title = [city.name, city.coordinates, city.valid_at ? `天气有效时间 ${city.valid_at} ${city.timezone}` : '', city.stale ? '上次成功数据，刷新未成功' : 'Open-Meteo 模式天气'].filter(Boolean).join(' · ');
-    const poster = el('img', 'wc-poster'); poster.src = sceneUrl(city.scene); poster.alt = ''; poster.decoding = 'async';
-    poster.loading = i < 6 ? 'eager' : 'lazy'; card.append(poster);
-    if (city.landmark && /^[a-z-]+\.webp$/.test(city.landmark.asset)) {
+    card.title = !city.loaded ? [city.name, city.coordinates, '暂无天气数据'].join(' · ') : [city.name, city.coordinates, city.valid_at ? `天气有效时间 ${city.valid_at} ${city.timezone}` : '', city.stale ? '上次成功数据，刷新未成功' : 'Open-Meteo 模式天气'].filter(Boolean).join(' · ');
+    // Group the art separately from labels so the city dialog can reuse the exact scene.
+    const artwork = data.illustrated ? el('span', 'wc-picture') : null;
+    const backdrop = artwork || card;
+    if (artwork) {
+      artwork.setAttribute('aria-hidden','true');
+      artwork.dataset.scene = city.loaded || city.sample ? city.scene : 'unknown';
+      artwork.dataset.night = card.dataset.night;
+      card.append(artwork);
+    }
+    const poster = el(city.painting?'span':'img', 'wc-poster');
+    if (city.painting) {
+      backdrop.dataset.painting=city.painting;
+      card.title += ` · 城市地标：${city.landmark.name}`;
+    } else {
+      poster.src = sceneUrl(city.scene); poster.alt = ''; poster.decoding = 'async';
+      poster.loading = i < 3 ? 'eager' : 'lazy';
+    }
+    backdrop.append(poster);
+    if (!city.painting && city.landmark && /^[a-z-]+\.webp$/.test(city.landmark.asset)) {
       card.dataset.landmark = city.landmark.id;
       const landmark = el('img', 'wc-landmark');
       landmark.src = `${data.asset_base}/landmarks/${city.landmark.asset}`;
-      landmark.alt = ''; landmark.decoding = 'async'; landmark.loading = i < 6 ? 'eager' : 'lazy';
+      landmark.alt = ''; landmark.decoding = 'async'; landmark.loading = i < 3 ? 'eager' : 'lazy';
       landmark.addEventListener('error', () => { landmark.hidden = true; }, {once:true, signal});
-      card.append(landmark);
+      backdrop.append(landmark);
       card.title += ` · 城市地标：${city.landmark.name}`;
     }
-    let layerName = ['rain', 'thunder'].includes(city.scene) ? 'rain-layer' : city.scene === 'snow' ? 'snow-layer' : 'cloud-layer';
-    const layer = el('img', 'wc-layer' + (layerName !== 'cloud-layer' ? ' particles' : '')); layer.src = `${data.asset_base}/${layerName}.png`; layer.alt = ''; layer.decoding = 'async'; card.append(layer);
+    const layerName = ['rain', 'thunder'].includes(city.scene) ? 'rain-layer' : city.scene === 'snow' ? 'snow-layer' : 'cloud-layer';
+    if (artwork && layerName !== 'cloud-layer') artwork.append(el('span','wc-precipitation'));
+    const layerUrl = `${data.asset_base}/${layerName}.${data.webpLayers ? 'webp' : 'png'}`;
+    const layer = el('img', 'wc-layer' + (layerName !== 'cloud-layer' ? ' particles' : ''));
+    if (!reduced.matches && (city.loaded || city.sample)) layer.src = layerUrl;
+    layer.alt = ''; layer.decoding = 'async'; backdrop.append(layer);
     card.append(el('span', 'wc-tint'));
     const motionZone = el('span', 'wc-motion-zone'); motionZone.setAttribute('aria-hidden', 'true'); card.append(motionZone);
     const cityLine = el('span', 'wc-city-line'); cityLine.append(el('span', 'wc-city-name', city.name), el('span', 'wc-coordinates', city.coordinates)); card.append(cityLine);
@@ -119,7 +144,7 @@ export default function(component) {
     card.append(details);
     const arrow = el('span', 'wc-open'); arrow.append(icon('arrow_forward')); card.append(arrow);
     if (city.stale || city.aqi_stale) card.append(el('span', 'wc-stale', city.stale ? '天气为上次更新' : 'AQI 为上次更新'));
-    card.addEventListener('click', () => openCity(city), {signal});
+    card.addEventListener('click', () => openCity(city, artwork), {signal});
     cards.push({card, name: city.name});
     let animations = []; let visible = true; let hovered = false; let entryTimer = null; let settleTimer = null;
     function stop(smooth = false) {
@@ -139,8 +164,9 @@ export default function(component) {
       }
     }
     function play(kind) {
-      if (disposed || reduced.matches || document.hidden || dialogOpen || !visible || !city.loaded) return;
+      if (disposed || reduced.matches || document.hidden || dialogOpen || !visible || !(city.loaded || city.sample)) return;
       stop(); card.dataset.motion = kind;
+      if (!layer.hasAttribute('src')) layer.src = layerUrl;
       card.dataset.landmarkReveal = String(kind === 'hover' && hovered);
       const duration = kind === 'entry' ? 2100 : 5200;
       const opts = {duration, iterations: kind === 'entry' ? 1 : Infinity, easing: 'ease-in-out'};
@@ -168,11 +194,17 @@ export default function(component) {
     const empty = el('div', 'wc-empty'); empty.append(el('span', '', '添加关注城市，随时查看天气并进入预报分析。'), button('添加城市', 'add_location_alt', () => emit('manage'))); root.append(empty);
   } else if (data.expanded) {
     root.append(cardsContainer);
-    const note = el('div', 'wc-footnote'); note.append(el('span', '', 'Open-Meteo 模式天气 · 卡片时间按地点时区显示 · 场景为天气与城市插画'));
-    note.append(el('span', '', '点击城市查看预报 · 悬停天气图像发现地标彩蛋')); root.append(note);
+    const note = el('div', 'wc-footnote');
+    note.append(el('span', '', data.offline ? '仅供预览，示例天气不参与分析和报告。' : 'Open-Meteo 模式天气 · 卡片时间按地点时区显示 · 场景为天气与城市插画'));
+    if (!data.offline) note.append(el('span', '', data.illustrated ? '点击城市查看预报' : '点击城市查看预报 · 悬停天气图像发现地标彩蛋'));
+    root.append(note);
   } else {
     const row = el('div', 'wc-strip-row'); const actions = el('div', 'wc-strip-actions');
-    actions.append(button('更多城市', 'chevron_right', () => cardsContainer.scrollBy({left:260, behavior:reduced.matches ? 'instant' : 'smooth'})));
+    actions.append(button('更多城市', 'chevron_right', () => {
+      const atEnd = cardsContainer.scrollLeft + cardsContainer.clientWidth >= cardsContainer.scrollWidth - 2;
+      const next = atEnd ? 0 : cardsContainer.scrollLeft + (cardsContainer.firstElementChild?.offsetWidth || 260);
+      cardsContainer.scrollTo({left:next, behavior:reduced.matches ? 'instant' : 'smooth'});
+    }));
     actions.append(button('展开天气墙', 'expand_more', () => emit('toggle')), button('管理城市', 'add_location_alt', () => emit('manage')));
     row.append(cardsContainer, actions); root.append(row);
   }
@@ -190,7 +222,7 @@ export default function(component) {
     if (data.cards.length && reduced.matches) sessionStorage.setItem(entryKey, data.entry_id);
   } catch (_) { /* A blocked storage policy safely leaves the component static. */ }
   if (!entryConsumed && !reduced.matches) {
-    Promise.allSettled(Array.from(cardsContainer.querySelectorAll('img')).map(img => img.decode())).then(() => {
+    Promise.allSettled(Array.from(cardsContainer.querySelectorAll('.wc-poster[loading=eager],.wc-layer[src]')).map(img => img.decode())).then(() => {
       if (!disposed) later(() => {
         // Streamlit can replace this render while imagery is decoding. Consume
         // the entry only when its surviving render is ready to start.

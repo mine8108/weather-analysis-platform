@@ -14,8 +14,6 @@ import os
 import re
 from datetime import datetime
 
-import streamlit as st
-from modules.ui.downloads import download_button
 
 from config import APP_VERSION
 
@@ -32,7 +30,7 @@ _CSS = """
   --bg:#f5f7fa;--card:#ffffff;}
 *{box-sizing:border-box;}
 body{margin:0;background:var(--bg);color:var(--ink);line-height:1.8;
-  font-family:"Microsoft YaHei","PingFang SC","Source Han Sans SC",sans-serif;}
+  font-family:"Noto Sans SC","PingFang SC","Source Han Sans SC",sans-serif;}
 .hero{background:linear-gradient(135deg,#1f6feb 0%,#2980b9 100%);
   color:#fff;padding:48px 24px;text-align:center;}
 .hero h1{margin:0 0 8px;font-size:30px;}
@@ -167,6 +165,7 @@ def build_manual_html(md_text):
 
 def render_sidebar_entry():
     """侧边栏手册入口按钮。"""
+    import streamlit as st
     if st.button("📖 用户使用手册", key="manual_open_btn", use_container_width=True,
                  help="打开详细使用手册：14 章，含 ERA5 下载全流程与常见问题"):
         st.session_state["_manual_open"] = True
@@ -175,6 +174,8 @@ def render_sidebar_entry():
 
 def render_manual_page():
     """主区手册页。调用方在渲染后应立即 st.stop()。"""
+    import streamlit as st
+    from modules.ui.downloads import download_button
     md_text = load_manual_markdown()
 
     top_left, top_right = st.columns([1, 2])

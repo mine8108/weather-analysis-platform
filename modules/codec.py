@@ -2,8 +2,6 @@
 气象报文解码模块：SYNOP、METAR 标准编码报文解析
 """
 
-import streamlit as st
-from modules.ui.table import render_table
 from datetime import datetime, timezone
 
 
@@ -344,10 +342,13 @@ def decode_metar(report, reference_time=None, *, provenance=None):
 
 
 def _save_codec_draft():
+    import streamlit as st
     st.session_state["codec_draft"] = {"type": st.session_state.get("codec_type"), "text": st.session_state.get("codec_input", "")}
 
 
 def render_codec_tab():
+    import streamlit as st
+    from modules.ui.table import render_table
     import hashlib
     import json
     from modules.ui.shell import page_heading

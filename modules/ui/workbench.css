@@ -1,5 +1,5 @@
 @font-face{font-family:WeatherSymbols;src:url('__MATERIAL_FONT_URL__') format('woff2');font-display:block}
-:root{--font-aether-ui:'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif;--font-display:'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif;--font-temp:'Segoe UI',sans-serif}
+:root{--font-aether-ui:'Segoe UI','Noto Sans SC','Source Han Sans SC','PingFang SC',DengXian,sans-serif;--font-display:'Segoe UI','Noto Sans SC','Source Han Sans SC','PingFang SC',DengXian,sans-serif;--font-temp:'Segoe UI',sans-serif}
 .stApp .block-container{max-width:1680px!important;padding:0 2.2rem 3rem!important}
 .stApp [data-testid=stHeader]{height:0;background:transparent}
 .stApp [data-testid=stAppDeployButton]{display:none}
@@ -23,7 +23,7 @@
 .st-key-workbench_nav button[aria-checked=true]{border-bottom-color:var(--accent)!important;color:var(--accent)!important}
 .st-key-workbench_content [data-testid=stPlotlyChart]{border:1px solid var(--border-color);background:var(--bg-primary);border-radius:12px;padding:9px 6px}
 .st-key-workbench_content [data-testid=stMetric]{box-shadow:none!important;border:1px solid var(--border-color)!important;background:var(--bg-primary)!important;border-radius:10px!important;padding:14px 18px!important}
-.st-key-workbench_content [data-testid=stMetricValue]{font-family:'Segoe UI','Microsoft YaHei',sans-serif;font-size:28px!important;font-weight:700}
+.st-key-workbench_content [data-testid=stMetricValue]{font-family:'Segoe UI','Noto Sans SC','PingFang SC',DengXian,sans-serif;font-size:28px!important;font-weight:700}
 .st-key-workbench_content [data-testid=stVerticalBlock]{gap:1rem}
 .st-key-workbench_content h3{font-size:21px!important;line-height:1.5!important}
 .st-key-workbench_content h4{font-size:19px!important;line-height:1.5!important;padding-top:0!important;padding-bottom:8px!important}

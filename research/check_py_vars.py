@@ -113,16 +113,26 @@ def main() -> int:
                         missing.append((str(path.relative_to(ROOT)), node.lineno,
                                         f'{key} → --{var}'))
 
-    # 3) 外置 CSS 资源：theme_assets 下的 .css 与 Python 字符串同等对待
+    # 3) Only stylesheets linked on the same page share its global :root variables.
+    # The independent web UI does not inherit Streamlit's Python design tokens.
+    html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+    web_sheets = {ROOT / name for name in re.findall(
+        r"""<link\b[^>]*\brel=["']stylesheet["'][^>]*\bhref=["']/?(web/[\w.-]+\.css)["']""", html)}
+    web_root = set()
+    for sheet in web_sheets:
+        css = re.sub(r"/\*.*?\*/", "", sheet.read_text(encoding="utf-8"), flags=re.S)
+        for block in re.findall(r":root\s*\{([^{}]*)\}", css):
+            web_root.update(re.findall(r"--([\w-]+)\s*:", block))
     for path in sorted(ROOT.rglob("*.css")):
         if any(part in SKIP_DIRS for part in path.parts):
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         local_defined = {m.group(1) for m in
                          re.finditer(r"--([A-Za-z0-9_-]+)\s*:", text)}
+        shared = web_root if path in web_sheets else defined
         for match in re.finditer(r"var\(--([a-z0-9-]+)\)", text):
             checked += 1
-            if match.group(1) not in defined and match.group(1) not in local_defined:
+            if match.group(1) not in shared and match.group(1) not in local_defined:
                 line = text[:match.start()].count("\n") + 1
                 missing.append((str(path.relative_to(ROOT)), line,
                                 f"--{match.group(1)}"))
@@ -132,8 +142,8 @@ def main() -> int:
         for rel, ln, name in missing:
             print(f"  {rel}:{ln}  {name}")
         return 1
-    print(f"所有 Python 侧 CSS 变量引用均可解析 OK（共校验 {checked} 处）")
-    print(f"（已定义变量 {len(defined)} 个）")
+    print(f"所有 Python 与样式表的 CSS 变量引用均可解析 OK（共校验 {checked} 处）")
+    print(f"（Streamlit 变量 {len(defined)} 个，独立工作台全局变量 {len(web_root)} 个）")
     return 0
 
 

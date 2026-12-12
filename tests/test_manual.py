@@ -139,16 +139,16 @@ def test_load_manual_markdown_returns_empty_when_missing():
 
 
 # ============================================================
-# 二、app.py 接线
+# 二、legacy_app.py 接线
 # ============================================================
 
 def _app_source():
-    with io.open(os.path.join(_APP_DIR, "app.py"), encoding="utf-8") as handle:
+    with io.open(os.path.join(_APP_DIR, "legacy_app.py"), encoding="utf-8") as handle:
         return handle.read()
 
 
 def test_app_wires_manual_entry_and_interception():
-    """app.py 必须提供侧边栏入口并在主区之前拦截手册页。"""
+    """legacy_app.py 必须提供侧边栏入口并在主区之前拦截手册页。"""
     source = _app_source()
     assert "render_sidebar_entry" in source
     assert "_manual_open" in source

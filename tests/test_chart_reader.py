@@ -392,7 +392,7 @@ def test_app_renders_chart_tab_without_data():
         return  # 无 Streamlit 环境（本文件的直跑模式）跳过
 
     from unittest.mock import patch
-    at = AppTest.from_file(os.path.join(_APP_DIR, "app.py"), default_timeout=60)
+    at = AppTest.from_file(os.path.join(_APP_DIR, "legacy_app.py"), default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "test-admin"
     at.secrets["SUPABASE_URL"] = "https://example.supabase.co"
     at.secrets["SUPABASE_ANON_KEY"] = "test-anon-key"
@@ -430,20 +430,20 @@ def test_analyzer_kept_public_logic():
 
 
 def test_app_dropped_dead_imports_and_registration():
-    source = _source("app.py")
+    source = _source("legacy_app.py")
     assert "check_against_extremes" not in source
     assert '"极值"' not in source
 
 
 def test_app_dropped_stale_manual_expander():
     """主区旧的「使用手册」折叠块与过期的 2026 标准引用必须移除。"""
-    source = _source("app.py")
+    source = _source("legacy_app.py")
     assert "HJ 633-2026" not in source
     assert "GB 3095-2026" not in source
 
 
 def test_no_module_still_reads_detection_result():
-    for path in ("app.py", "modules/analyzer.py", "modules/ai_narrative.py"):
+    for path in ("legacy_app.py", "modules/analyzer.py", "modules/ai_narrative.py"):
         assert "detection_result" not in _source(path), path
 
 

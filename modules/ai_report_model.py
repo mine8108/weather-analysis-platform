@@ -54,7 +54,7 @@ def _identity(item, seen):
 
 def decode_report(raw_response, source_images):
     """Return a complete structured model, or an explicit raw-text fallback."""
-    from modules.ai_narrative import parse_sections
+    from modules.vision_transport import parse_sections
     raw = str(raw_response or "")
     source = [{k: v for k, v in item.items() if k != "data_bytes"} for item in source_images or []]
     fallback = {"schema_version": 1, "structured": False, "source_images": source,

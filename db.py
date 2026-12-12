@@ -67,7 +67,7 @@ def save_dataset(df: pd.DataFrame, name: str, dataset_id: str | None = None) -> 
         ).execute()
         data = res.data if hasattr(res, "data") else res
         if isinstance(data, dict) and data.get("ok"):
-            invalidate_dataset_cache()
+            invalidate_dataset_cache(uid)
             return True
         err = (data or {}).get("error", "写入失败") if isinstance(data, dict) else "写入失败"
         st.error(save_error_message(err))
@@ -90,7 +90,7 @@ def _scalar_rpc(name: str, default: int, uid: str | None = None) -> int:
         return default
     try:
         res = sb.rpc(name, {"p_user_id": uid}).execute()
-        return int(res.data or default)
+        return int(res.data) if res.data is not None else default
     except Exception as exc:
         _LOG.warning("存储 RPC %s 失败", name, exc_info=True)
         if is_session_error(exc):
@@ -139,11 +139,10 @@ def list_datasets(uid: str):
     return list_datasets_result(uid)[0]
 
 
-def invalidate_dataset_cache() -> None:
-    """保存/删除后清掉侧边栏缓存，下一次 rerun 重新拉取。"""
-    get_storage_usage_bytes.clear()
-    get_storage_quota_bytes.clear()
-    list_datasets.clear()
+def invalidate_dataset_cache(uid: str) -> None:
+    """保存或删除只改变当前用户的已用容量和数据集列表。"""
+    get_storage_usage_bytes.clear(uid)
+    list_datasets.clear(uid)
 
 
 def load_dataset_result(dataset_id: str):
@@ -216,7 +215,7 @@ def delete_dataset(dataset_id: str) -> bool:
         sb.table("datasets").delete().eq("id", dataset_id).eq(
             "user_id", uid
         ).execute()
-        invalidate_dataset_cache()
+        invalidate_dataset_cache(uid)
         return True
     except Exception as exc:
         _LOG.warning("删除数据集失败 dataset_id=%s", dataset_id, exc_info=True)

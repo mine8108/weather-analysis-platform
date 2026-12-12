@@ -52,19 +52,11 @@ def _build_professional_report(doc, df, fc_df, fc_analysis, life_indices,
     # ---- 一、报告说明 ----
     # 紧凑排列：目录后不分页，后续章节也不分页（除非内容特别长）
     doc.add_heading(section_titles["报告说明"], level=1)
-    doc.add_paragraph(
-        "本报告基于观测数据和/或数值预报数据自动生成，结合统计、图表、事件检测、"
-        "生活指南、防御建议等多个维度，为气象工作者和决策者提供专业的分析参考。"
-    )
-    doc.add_paragraph(
-        "数据处理遵循标准质量控制流程，事件检测采用国家预警分级标准，"
-        "生活指数参照气象行业常用分级方法。预报数据使用 NOAA GFS 全球预报系统，"
-        "免注册、可商用、空间分辨率约 0.25°，最长预报周期 16 天。"
-    )
-    doc.add_paragraph(
-        "本报告中的数据以结构化表格形式呈现，清晰可读、便于检索；"
-        "如需可视化图表，请回到应用界面查看交互式 Plotly 图表。"
-    )
+    doc.add_paragraph("本报告汇总所选数据的统计结果。交互图表可在工作台查看和导出。")
+    if has_obs:
+        doc.add_paragraph("观测资料按取值范围、时间一致性和完整性检查。事件以当前分析阈值判定。")
+    if has_fc:
+        doc.add_paragraph("预报部分使用当前工作台所选地点和时段的逐小时模式结果。")
 
     # ---- 二、观测数据统计摘要 ----
     if has_obs:
@@ -88,7 +80,7 @@ def _build_professional_report(doc, df, fc_df, fc_analysis, life_indices,
                         f"{s.mean():.2f}",
                         f"{s.min():.2f}",
                         f"{s.max():.2f}",
-                        f"{s.std():.2f}",
+                        f"{s.std():.2f}" if len(s) >= 2 else "—",
                         str(len(s)),
                     ])
             _add_table(doc,
@@ -104,8 +96,7 @@ def _build_professional_report(doc, df, fc_df, fc_analysis, life_indices,
     if has_obs and warnings_list:
         doc.add_heading(section_titles["事件检测与预警"], level=1)
         doc.add_paragraph(
-            "以下事件根据国家预警分级标准（《气象灾害预警信号发布与传播办法》）"
-            "自动识别，按等级由高到低排列。")
+            "以下事件按当前会话的预警规则识别，并按等级由高到低排列。")
         _render_warnings_table_pro(doc, warnings_list)
 
     # ---- 四、数值预报概况 ----
@@ -128,29 +119,28 @@ def _build_professional_report(doc, df, fc_df, fc_analysis, life_indices,
     # ---- 六、技术说明 ----
     doc.add_heading(section_titles["技术说明"], level=1)
     doc.add_heading("数据来源", level=2)
-    doc.add_paragraph(
-        "• 观测数据：用户上传的 CSV/Excel 气象观测记录\n"
-        "• 预报数据：Open-Meteo GFS（全球预报系统），空间分辨率 0.25°，"
-        "时间分辨率 1 小时，最长 16 天"
-    )
+    if has_obs:
+        doc.add_paragraph("观测数据来自 " + (source or "当前观测数据集"))
+    if has_fc:
+        doc.add_paragraph("预报数据来自 Open-Meteo 逐小时预报。")
+
     doc.add_heading("预警分级标准", level=2)
     doc.add_paragraph(
         "采用国家预警四级体系：蓝色（IV级，一般）→ 黄色（III级，较重）"
         "→ 橙色（II级，严重）→ 红色（I级，特别严重）。"
-        "具体阈值见 config.py 中的各类预警阈值常量"
-        "（HIGH_TEMP_WARNING / COLD_WAVE_WARNING / GALE_WARNING / FOG_WARNING / "
-        "RAINSTORM_WARNING / FROST_WARNING / THUNDER_WARNING / HAZE_WARNING）。"
+        "当前阈值可在工作台的预警阈值设置中查阅。"
     )
-    doc.add_heading("生活指数计算方法", level=2)
-    doc.add_paragraph(
-        "穿衣指数：按气温分 6 档（0 酷热 / 1 夏装 / 2 轻便 / 3 春秋装 / 4 初冬装 / 5 厚冬装）\n"
-        "带伞建议：按未来 72 小时累计降水与天气码分 3 档（0 无需带伞 / 2 建议备伞 / 3 必带伞）\n"
-        "体感舒适度：Thom 不适指数（SSD = T - 0.55·(1-RH)·(T-14) - V^(1/3)·(T-10)/20）\n"
-        "运动指数：按温湿度组合折算 0-100 分后分级\n"
-        "紫外线：由天气码近似分 4 档（弱/中/强/很强）\n"
-        "洗车指数：按未来 72 小时累计降水分 3 档（适宜/较适宜/不适宜）\n"
-        "晾晒指数：按降水与湿度组合折算 0-100 分后分级"
-    )
+    if life_indices:
+        doc.add_heading("生活指数计算方法", level=2)
+        doc.add_paragraph(
+            "穿衣指数：按气温分 6 档（0 酷热 / 1 夏装 / 2 轻便 / 3 春秋装 / 4 初冬装 / 5 厚冬装）\n"
+            "带伞建议：按未来 72 小时累计降水与天气码分 3 档（0 无需带伞 / 2 建议备伞 / 3 必带伞）\n"
+            "体感舒适度：Thom 不适指数（SSD = T - 0.55·(1-RH)·(T-14) - V^(1/3)·(T-10)/20）\n"
+            "运动指数：按温湿度组合折算 0-100 分后分级\n"
+            "紫外线：由天气码近似分 4 档（弱/中/强/很强）\n"
+            "洗车指数：按未来 72 小时累计降水分 3 档（适宜/较适宜/不适宜）\n"
+            "晾晒指数：按降水与湿度组合折算 0-100 分后分级"
+        )
 
     # ---- 七、防御建议 ----
     if has_obs and has_warnings:
@@ -230,13 +220,13 @@ def _render_forecast_section(doc, fc_analysis):
         if tt:
             rows.append([
                 "趋势变化",
-                f"{tt.get('diff_mean', 0):+.1f} ℃",
-                f"±{tt.get('diff_std', 0):.1f} ℃",
+                f"{tt['diff_mean']:+.1f} ℃" if pd.notna(tt.get("diff_mean")) else "—",
+                f"±{tt['diff_std']:.1f} ℃" if pd.notna(tt.get("diff_std")) else "—",
             ])
             rows.append([
                 "波动程度",
                 tt.get("volatility", ""),
-                f"标准差 {tt.get('overall_std', 0):.1f} ℃",
+                f"标准差 {tt['overall_std']:.1f} ℃" if pd.notna(tt.get("overall_std")) else "—",
             ])
         rows.append([
             "连续高温",

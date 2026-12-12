@@ -5,7 +5,6 @@ import numpy as np
 import pandas as pd
 
 from modules import analyzer, data_quality
-from utils import df_fingerprint
 
 ANALYSIS_VERSION = "2026-10-23.1"
 DETECTORS = (
@@ -16,17 +15,18 @@ DETECTORS = (
 
 
 def analysis_key(df):
+    from utils import df_fingerprint
     return (ANALYSIS_VERSION, df_fingerprint(df),
             json.dumps(analyzer.current_thresholds(), sort_keys=True, ensure_ascii=False))
 
 
-def analyze_observations(df):
+def analyze_observations(df, *, issues=None):
     result = {"warnings": [], "score": 0.0, "notes": [], "status": "unavailable"}
     if df is None or df.empty:
         result["notes"] = ["没有可分析的观测数据。"]
         return result
-    issues = (data_quality.range_check(df) + data_quality.temporal_consistency_check(df)
-              + data_quality.completeness_check(df))
+    if issues is None:
+        issues = data_quality.collect_issues(df)
     result["score"] = data_quality.compute_quality_score(df, issues)
     result["notes"] = [i["field"] + "：" + i["detail"] for i in issues]
     required = {"temperature", "wind_speed", "precipitation", "visibility", "weather_code"}

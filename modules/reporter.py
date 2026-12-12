@@ -8,8 +8,6 @@ from io import BytesIO
 from datetime import datetime
 import traceback
 
-import streamlit as st
-from modules.ui.downloads import download_button
 
 from config import get_debug_mode
 
@@ -34,6 +32,7 @@ def export_report_word(df, warnings_list, score, source="",
     try:
         from docx import Document
     except ImportError:
+        import streamlit as st
         st.error("python-docx 未安装，无法导出 Word 报告")
         return None
 
@@ -64,6 +63,8 @@ def export_report_word(df, warnings_list, score, source="",
 
 
 def render_export_tab(df, warnings_list, score, source=""):
+    import streamlit as st
+    from modules.ui.downloads import download_button
     from modules.analysis_service import ensure_analysis, analysis_key
     from modules.nwp.calc import _analyze_forecast
     from modules.report.preview import preview_html

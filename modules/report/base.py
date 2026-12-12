@@ -44,7 +44,15 @@ _SUBTLE_COLOR = "6B7280"          # 副文本灰
 def _set_default_styles(doc):
     """设置文档默认样式：正文字号、字体、段间距（紧凑版）"""
     style = doc.styles["Normal"]
-    style.font.name = "Microsoft YaHei"
+    for name in ("Normal", "Title", "Heading 1", "Heading 2", "Heading 3"):
+        if name not in doc.styles:
+            continue
+        text_style = doc.styles[name]
+        text_style.font.name = "Noto Sans SC"
+        fonts = text_style.element.get_or_add_rPr().rFonts
+        fonts.set(qn("w:eastAsia"), "Noto Sans SC")
+        for attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme"):
+            fonts.attrib.pop(qn("w:" + attr), None)
     style.font.size = Pt(10.5)
     pf = style.paragraph_format
     pf.space_before = Pt(2)
@@ -52,19 +60,13 @@ def _set_default_styles(doc):
     pf.line_spacing = 1.25
 
     # 压缩各级标题间距
-    for level in range(0, 3):
-        try:
-            h_style = doc.styles[f"Heading {level}"]
-            hpf = h_style.paragraph_format
-            hpf.space_before = Pt(8 if level == 1 else (6 if level == 2 else 4))
-            hpf.space_after = Pt(4 if level == 1 else (2 if level == 2 else 2))
-            if hasattr(h_style, "font"):
-                if level == 1:
-                    h_style.font.size = Pt(14)
-                elif level == 2:
-                    h_style.font.size = Pt(12)
-        except Exception:
-            pass
+    for level, size in enumerate((14, 12, 11), 1):
+        name = f"Heading {level}"
+        if name in doc.styles:
+            heading = doc.styles[name]
+            heading.font.size = Pt(size)
+            heading.paragraph_format.space_before = Pt(10 - 2 * level)
+            heading.paragraph_format.space_after = Pt(4 if level == 1 else 2)
 
 
 def _add_page_break(doc):
@@ -205,6 +207,7 @@ def export_data_csv(df):
         dt = df_safe[col].dtype
         if pd.api.types.is_object_dtype(dt) or pd.api.types.is_string_dtype(dt):
             df_safe[col] = df_safe[col].map(_sanitize_cell_for_csv)
+    df_safe.columns = [_sanitize_cell_for_csv(col) for col in df_safe.columns]
     return df_safe.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
 
 

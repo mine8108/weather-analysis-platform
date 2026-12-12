@@ -229,7 +229,7 @@ def test_direct_report_export_includes_warnings_and_invalidates_when_data_change
         raise AssertionError("Regression test must stay offline")
     monkeypatch.setattr("requests.get", offline)
     monkeypatch.setattr("requests.post", offline)
-    at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=60)
+    at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "legacy_app.py"), default_timeout=60)
     at.secrets["ADMIN_PASSWORD"] = "test-only"
     at.session_state["auth_user"] = {"id": "review-user", "email": "test@example.invalid"}
     at.session_state["_wall_show"] = False

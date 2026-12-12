@@ -4,7 +4,6 @@
 因此只能在登录会话建立之后惰性导入。
 """
 
-import hashlib
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -26,7 +25,7 @@ _ADMIN_GLOBAL_MAX = 20           # 全局窗口内最多失败次数
 _ADMIN_SESSION_SECONDS = 600     # 解锁后 10 分钟自动失效
 
 # 读图配额默认值（与 sql/schema.sql 第 9 节保持一致；tests/test_vision_quota.py 锁定）。
-# 数据库里已有值的用户以数据库为准，这里只是新列缺失或查询失败时的显示兜底。
+# 仅供核对新用户默认值，编辑时始终读取该用户实际配额。
 _DEFAULT_VISION_CALLS = 10
 _DEFAULT_VISION_TOKENS = 80000
 
@@ -88,10 +87,8 @@ def _try_admin_unlock(admin_pw: str, pw: str) -> None:
 
 def _admin_unlock_expired() -> bool:
     """解锁超过 _ADMIN_SESSION_SECONDS 后自动失效。"""
-    import time as _t
-
     t = st.session_state.get("admin_unlock_time", 0)
-    return bool(t) and (_t.time() - t) > _ADMIN_SESSION_SECONDS
+    return bool(t) and (time.time() - t) > _ADMIN_SESSION_SECONDS
 
 
 def render_admin_panel():
@@ -215,114 +212,107 @@ def render_admin_panel():
             sel = st.selectbox("选择用户", list(user_opts.keys()), key="admin_user_sel")
             uid = user_opts[sel]
 
-            # 用量
-            try:
-                used = sb_admin.rpc("get_storage_usage", {"p_user_id": uid}).execute()
-                quota = sb_admin.rpc("get_storage_quota", {"p_user_id": uid}).execute()
-                used_b = int(used.data or 0)
-                quota_b = int(quota.data or 10485760)
-                st.write(
-                    f"存储用量：**{_fmt_mb(used_b)} / {_fmt_mb(quota_b)}**"
-                )
-            except Exception:
-                st.write("用量查询失败。")
+            _render_user_quotas(sb_admin, uid)
 
-            # 调整配额
-            new_mb = st.number_input(
-                "配额（MB）", min_value=1, max_value=102400,
-                value=max(1, int(quota_b / 1048576)), step=1, key="quota_mb"
-            )
-            if st.button("保存配额", key="quota_save"):
-                try:
-                    sb_admin.table("profiles").update(
-                        {"storage_quota_bytes": int(new_mb) * 1048576}
-                    ).eq("user_id", uid).execute()
-                    _audit_admin(sb_admin, "quota.storage.update", uid,
-                                 {"mb": int(new_mb)})
-                    st.success("配额已更新。")
-                except Exception as e:
-                    st.error(safe_error_text(e, "更新失败。"))
 
-            st.divider()
+def _save_quota(sb_admin, uid, fields, action, detail):
+    """只在目标用户的配额确实写入后记录成功。"""
+    try:
+        result = sb_admin.table("profiles").update(fields).eq("user_id", uid).execute()
+        if not result.data:
+            st.error("未找到该用户的配额记录，请刷新用户列表。")
+            return
+    except Exception as exc:
+        st.error(safe_error_text(exc, "更新失败。"))
+        return
+    _audit_admin(sb_admin, action, uid, detail)
+    if "storage_quota_bytes" in fields:
+        from db import get_storage_quota_bytes
+        get_storage_quota_bytes.clear(uid)
+    st.success("配额已更新。")
 
-            # --- 5.3 读图配额（sql/schema.sql 第 9 节）---
-            # 读图用的是部署方的 API 密钥，任何用户的每次调用都计费在部署方账上，
-            # 因此这两项是成本控制的唯一旋钮。每日次数给 0 即等于停用该用户的读图；
-            # 单次调用不设固定 token 上限，只受每日 token 余额约束。
-            st.subheader("读图配额（每日）")
-            prof_row = {}
-            try:
-                prof = (
-                    sb_admin.table("profiles")
-                    .select("vision_calls_per_day,vision_tokens_per_day,"
-                            "outbound_calls_per_day")
-                    .eq("user_id", uid)
-                    .execute()
-                )
-                prof_row = (prof.data or [{}])[0] if prof.data else {}
-                today = (datetime.now(timezone(timedelta(hours=8)))).date().isoformat()
-                usage_rows = (
-                    sb_admin.table("vision_usage")
-                    .select("calls,total_tokens")
-                    .eq("user_id", uid)
-                    .eq("day", today)
-                    .execute()
-                )
-                used_row = (usage_rows.data or [{}])[0] if usage_rows.data else {}
-                st.caption(
-                    "今日已用 %s / %s 次 · token %s / %s（每日 0 点北京时间重置）"
-                    % (used_row.get("calls", 0),
-                       prof_row.get("vision_calls_per_day", _DEFAULT_VISION_CALLS),
-                       used_row.get("total_tokens", 0),
-                       prof_row.get("vision_tokens_per_day", _DEFAULT_VISION_TOKENS))
-                )
-            except Exception:
-                st.caption("读图用量查询失败。若刚升级代码，请先重跑 sql/schema.sql。")
 
-            vc1, vc2 = st.columns(2)
-            with vc1:
-                calls_day = st.number_input(
-                    "每日次数", min_value=0, max_value=200, step=1,
-                    value=int(prof_row.get("vision_calls_per_day", _DEFAULT_VISION_CALLS) or 0),
-                    key="vq_calls")
-            with vc2:
-                tokens_day = st.number_input(
-                    "每日 token", min_value=0, max_value=100000000, step=10000,
-                    value=int(prof_row.get("vision_tokens_per_day", _DEFAULT_VISION_TOKENS) or 0),
-                    key="vq_tokens")
-            st.caption("单次调用不设固定 token 上限，可用额度等于当日剩余 token。")
-            if st.button("保存读图配额", key="vq_save"):
-                try:
-                    sb_admin.table("profiles").update({
-                        "vision_calls_per_day": int(calls_day),
-                        "vision_tokens_per_day": int(tokens_day),
-                    }).eq("user_id", uid).execute()
-                    _audit_admin(sb_admin, "quota.vision.update", uid, {
-                        "calls": int(calls_day),
-                        "tokens": int(tokens_day),
-                    })
-                    st.success("读图配额已更新（对该用户的下一次生成生效）。")
-                except Exception as e:
-                    st.error(safe_error_text(e, "更新失败。"))
+def _render_user_quotas(sb_admin, uid):
+    # 只用同一份用户档案填充表单，避免查询失败时把默认配额写回数据库。
+    try:
+        profile = (
+            sb_admin.table("profiles")
+            .select("storage_quota_bytes,vision_calls_per_day,vision_tokens_per_day,"
+                    "outbound_calls_per_day")
+            .eq("user_id", uid)
+            .execute().data[0]
+        )
+        quota_b = int(profile["storage_quota_bytes"])
+        calls_limit = int(profile["vision_calls_per_day"])
+        tokens_limit = int(profile["vision_tokens_per_day"])
+        outbound_limit = int(profile["outbound_calls_per_day"])
+    except Exception as exc:
+        _LOG.warning("管理员读取用户配额失败 err=%s", type(exc).__name__)
+        st.error("未能读取完整的用户配额，已暂停编辑。请刷新后重试。")
+        return
 
-            # --- 5.4 出站请求配额（SEC-02）---
-            # 外部数据接口按部署方共享配额计费/限流，0 表示停用该用户的所有出站请求。
-            st.subheader("外部请求配额（每日）")
-            out_calls = st.number_input(
-                "每日外部请求次数", min_value=0, max_value=100000, step=10,
-                value=int(prof_row.get("outbound_calls_per_day", 200) or 0),
-                key="oq_calls")
-            st.caption("覆盖 GFS / 空气质量 / 历史 API / 天气墙批量请求；0 表示停用。")
-            if st.button("保存外部请求配额", key="oq_save"):
-                try:
-                    sb_admin.table("profiles").update({
-                        "outbound_calls_per_day": int(out_calls),
-                    }).eq("user_id", uid).execute()
-                    _audit_admin(sb_admin, "quota.outbound.update", uid,
-                                 {"calls": int(out_calls)})
-                    st.success("外部请求配额已更新。")
-                except Exception as e:
-                    st.error(safe_error_text(e, "更新失败。"))
+    if not (0 <= quota_b <= 102400 * 1048576 and 0 <= calls_limit <= 200
+            and 0 <= tokens_limit <= 100000000 and 0 <= outbound_limit <= 100000):
+        st.warning("当前配额超出面板可编辑范围，请在数据库中核对。")
+        return
+
+    try:
+        used = sb_admin.rpc("get_storage_usage", {"p_user_id": uid}).execute()
+        used_b = int(used.data)
+    except Exception:
+        st.warning("存储用量查询失败，已暂停编辑存储配额。")
+    else:
+        st.write(f"存储用量：**{_fmt_mb(used_b)} / {_fmt_mb(quota_b)}**")
+        new_mb = st.number_input(
+            "配额（MB）", min_value=0, max_value=102400,
+            value=quota_b // 1048576, step=1, key=f"quota_mb_{uid}"
+        )
+        if st.button("保存配额", key=f"quota_save_{uid}"):
+            _save_quota(sb_admin, uid, {"storage_quota_bytes": new_mb * 1048576},
+                        "quota.storage.update", {"mb": new_mb})
+
+    st.divider()
+    st.subheader("读图配额（每日）")
+    try:
+        today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+        rows = (
+            sb_admin.table("vision_usage")
+            .select("calls,total_tokens")
+            .eq("user_id", uid)
+            .eq("day", today)
+            .execute().data
+        )
+        used_row = rows[0] if rows else {}
+        st.caption(
+            "今日已用 %s / %s 次 · token %s / %s（每日 0 点北京时间重置）"
+            % (used_row.get("calls", 0), calls_limit, used_row.get("total_tokens", 0), tokens_limit)
+        )
+    except Exception:
+        st.caption("读图用量查询失败。")
+
+    vc1, vc2 = st.columns(2)
+    with vc1:
+        calls_day = st.number_input(
+            "每日次数", min_value=0, max_value=200, step=1,
+            value=calls_limit, key=f"vq_calls_{uid}")
+    with vc2:
+        tokens_day = st.number_input(
+            "每日 token", min_value=0, max_value=100000000, step=10000,
+            value=tokens_limit, key=f"vq_tokens_{uid}")
+    st.caption("单次调用不设固定 token 上限，可用额度等于当日剩余 token。")
+    if st.button("保存读图配额", key=f"vq_save_{uid}"):
+        _save_quota(sb_admin, uid, {"vision_calls_per_day": calls_day,
+                                    "vision_tokens_per_day": tokens_day},
+                    "quota.vision.update", {"calls": calls_day, "tokens": tokens_day})
+
+    st.subheader("外部请求配额（每日）")
+    out_calls = st.number_input(
+        "每日外部请求次数", min_value=0, max_value=100000, step=10,
+        value=outbound_limit, key=f"oq_calls_{uid}")
+    st.caption("覆盖 GFS / 空气质量 / 历史 API / 天气墙批量请求；0 表示停用。")
+    if st.button("保存外部请求配额", key=f"oq_save_{uid}"):
+        _save_quota(sb_admin, uid, {"outbound_calls_per_day": out_calls},
+                    "quota.outbound.update", {"calls": out_calls})
 
 
 def _audit_admin(sb_admin, action, target_user=None, detail=None):

@@ -4,7 +4,6 @@
 
 import pandas as pd
 import numpy as np
-import streamlit as st
 from config import FIELD_RANGES
 
 
@@ -80,29 +79,21 @@ def temporal_consistency_check(df):
         "humidity": (30.0, "1h 湿度变化≥30%"),
     }
 
-    if "station_id" in df.columns:
-        groups = [g for _, g in df.groupby("station_id", dropna=False)]
-    else:
-        groups = [df]
-
-    for field, (threshold, desc) in check_rules.items():
-        if field not in df.columns:
-            continue
-        total_spikes = 0
-        for g in groups:
-            if field not in g.columns or len(g) < 2:
-                continue
-            g = g.sort_values("timestamp")
-            values = _numeric(g, field)
-            diffs = values.diff().abs()
-            step_hours = (
-                pd.to_datetime(g["timestamp"], errors="coerce")
-                .diff()
-                .dt.total_seconds()
-                / 3600.0
-            )
-            is_hourly = step_hours.between(0.5, 1.5)
-            total_spikes += int(((diffs > threshold) & is_hourly).sum())
+    # Sort once. The same station boundary and elapsed-time mask applies to all three fields.
+    present = [field for field in check_rules if field in df]
+    if not present:
+        return issues
+    keys = ["station_id", "timestamp"] if "station_id" in df else ["timestamp"]
+    ordered = df[keys + present].sort_values(keys, kind="stable")
+    hourly = (pd.to_datetime(ordered["timestamp"], errors="coerce")
+              .diff().dt.total_seconds().between(1800, 5400))
+    if "station_id" in ordered:
+        station = ordered["station_id"]
+        same_station = station.eq(station.shift()) | (station.isna() & station.shift().isna())
+        hourly &= same_station.fillna(False)
+    for field in present:
+        threshold, desc = check_rules[field]
+        total_spikes = int(((_numeric(ordered, field).diff().abs() > threshold) & hourly).sum())
         if total_spikes:
             issues.append({
                 "type": "数据突跳",
@@ -159,18 +150,21 @@ def compute_quality_score(df, issues):
     return max(0.0, round(score, 1))
 
 
-def render_quality_report(df, compact=False):
+def collect_issues(df):
+    return range_check(df) + temporal_consistency_check(df) + completeness_check(df)
+
+
+def render_quality_report(df, compact=False, *, issues=None):
     """渲染数据质量报告"""
+    import streamlit as st
     st.markdown("#### 检查结果") if compact else st.subheader("[质控] 数据质量控制")
 
     if df is None or df.empty:
         st.info("请先导入数据")
         return
 
-    issues = []
-    issues += range_check(df)
-    issues += temporal_consistency_check(df)
-    issues += completeness_check(df)
+    if issues is None:
+        issues = collect_issues(df)
 
     score = compute_quality_score(df, issues)
 

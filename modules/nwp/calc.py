@@ -57,7 +57,7 @@ def _analyze_forecast(fdf):
 
     dmax_t = daily.groupby("date")["temperature"].max()
     dmin_t = daily.groupby("date")["temperature"].min()
-    dprecip = daily.groupby("date")["precipitation"].sum()
+    dprecip = daily.groupby("date")["precipitation"].sum(min_count=1)
     dmax_ws = daily.groupby("date")["wind_speed"].max()
     davg_rh = daily.groupby("date")["humidity"].mean()
     # 昼夜温差
@@ -65,7 +65,7 @@ def _analyze_forecast(fdf):
 
     # 6h 聚合：温度和降水
     h6_temp = daily.groupby("hour6")["temperature"].max()
-    h6_precip = daily.groupby("hour6")["precipitation"].sum()
+    h6_precip = daily.groupby("hour6")["precipitation"].sum(min_count=6)
 
     ndays = len(dmax_t)
     results = {
@@ -113,7 +113,7 @@ def _analyze_forecast(fdf):
             # 原实现直接 join 日期对象，连续 3 天高温时会抛 TypeError。
             streak_text = [str(d) for d in hot_streak_dates]
             hot_detail += f"，其中连续{max_consec_hot}天高温（"
-            hot_detail += ("~".join(streak_text[:2]) if len(streak_text) >= 2
+            hot_detail += ("~".join([streak_text[0], streak_text[-1]]) if len(streak_text) >= 2
                            else streak_text[0])
             hot_detail += "）"
         hot_detail += "。"
@@ -163,7 +163,7 @@ def _analyze_forecast(fdf):
                     break
     results["precision"]["precip_cats"] = precip_cats
     # 6h 最大降水片段
-    if len(h6_precip) > 0:
+    if h6_precip.notna().any():
         results["precision"]["max_6h_precip"] = (float(h6_precip.max()), str(h6_precip.idxmax()))
 
     # ----- 3. 大风预警 -----
@@ -187,27 +187,38 @@ def _analyze_forecast(fdf):
         })
 
     # ----- 4. 极端值 + 日较差 -----
+    def extreme(series, high=True):
+        if not series.notna().any():
+            return float("nan"), ""
+        idx = series.idxmax() if high else series.idxmin()
+        return float(series.loc[idx]), str(idx)
+
     results["extremes"] = {
-        "max_temp": (float(dmax_t.max()), str(dmax_t.idxmax())),
-        "min_temp": (float(dmin_t.min()), str(dmin_t.idxmin())),
-        "max_daily_precip": (float(dprecip.max()), str(dprecip.idxmax())),
-        "total_precip": float(dprecip.sum()),
-        "max_wind": (float(dmax_ws.max()), str(dmax_ws.idxmax())),
+        "max_temp": extreme(dmax_t),
+        "min_temp": extreme(dmin_t, False),
+        "max_daily_precip": extreme(dprecip),
+        "total_precip": float(dprecip.sum(min_count=1)),
+        "max_wind": extreme(dmax_ws),
         "ndays": ndays,
     }
     results["precision"]["diurnal"] = {
-        "max_range": (float(diurnal.max()), str(diurnal.idxmax())),
+        "max_range": extreme(diurnal),
         "mean_range": float(diurnal.mean()),
         "warm_nights": int((dmin_t >= 25).sum()),  # 热带夜
     }
 
     # ----- 5. 趋势（含置信区间 + 波动） -----
-    first3 = dmax_t.iloc[:min(3, ndays)]
-    last3 = dmax_t.iloc[-min(3, ndays):]
+    # 短时段采用互不重叠的首尾窗口，一天无法判断日际变化。
+    block = max(1, min(3, ndays // 2))
+    first3 = dmax_t.iloc[:block]
+    last3 = dmax_t.iloc[-block:]
     diff_mean = last3.mean() - first3.mean()
     diff_std = np.sqrt(first3.std() ** 2 + last3.std() ** 2)
     t_parts = []
-    if abs(diff_mean) > 3:
+    if ndays < 2 or not np.isfinite(diff_mean):
+        diff_mean = np.nan
+        t_parts.append("数据不足")
+    elif abs(diff_mean) > 3:
         t_parts.append("明显" + ("升温" if diff_mean > 0 else "降温"))
     elif abs(diff_mean) > 1:
         t_parts.append("小幅" + ("升温" if diff_mean > 0 else "降温"))
@@ -216,7 +227,9 @@ def _analyze_forecast(fdf):
     t_trend = t_parts[0]
     # 波动程度
     overall_std = float(dmax_t.std())
-    if overall_std > 5:
+    if not np.isfinite(overall_std):
+        t_volatility = "数据不足"
+    elif overall_std > 5:
         t_volatility = "剧烈波动"
     elif overall_std > 3:
         t_volatility = "波动较大"
@@ -226,6 +239,7 @@ def _analyze_forecast(fdf):
         t_volatility = "变化平缓"
     results["trends"]["temperature"] = t_trend
     results["precision"]["temp_trend"] = {
+        "block_days": block,
         "diff_mean": float(diff_mean),
         "diff_std": float(diff_std),
         "overall_std": overall_std,
@@ -288,8 +302,12 @@ def _analyze_forecast(fdf):
         })
 
     # ----- 7. 总述（更精准） -----
-    parts = [f"未来{ndays}天气温{t_trend} ({diff_mean:+.1f}C, 波动 {t_volatility}, 标准差 {overall_std:.1f}C)"]
-    if precip_days > 0:
+    parts = ([f"未来{ndays}天气温{t_trend}（{diff_mean:+.1f}℃，{t_volatility}，标准差 {overall_std:.1f}℃）"]
+             if np.isfinite(diff_mean) and np.isfinite(overall_std)
+             else ["有效日数不足，暂不判断日际气温变化"])
+    if fdf["precipitation"].isna().any() or len(fdf) < ndays * 24:
+        parts.append("降水时次不完整，统计仅覆盖有效时次")
+    elif precip_days > 0:
         parts.append(f"共{precip_days}个降水日，累计{results['extremes']['total_precip']:.0f} mm")
         if max_consec_rain >= 3:
             parts.append(f"最长连续{max_consec_rain}天有降水")
@@ -308,7 +326,7 @@ def _analyze_forecast(fdf):
 
     if len(hot) > 0:
         t["travel"].append(f"未来{len(hot)}天有高温 ({hot.max():.0f}C)，外出避开 11:00-15:00 时段，备足饮水。")
-        t["agri"].append(f"高温天气 ({len(hot)} 天 >=35C, 连续最多{max_consec_hot}天)：及时灌溉降温；设施大棚覆盖遮阳网；禽畜采取喷淋降温。")
+        t["agri"].append(f"高温天气 ({len(hot)} 天 >={_high['黄色']:g}℃, 连续最多{max_consec_hot}天)：及时灌溉降温；设施大棚覆盖遮阳网；禽畜采取喷淋降温。")
 
     if max_consec_hot >= 5:
         t["travel"].append(f"连续{max_consec_hot}天高温将形成热浪，老人/儿童/慢性病患者避免户外活动。")
@@ -325,7 +343,7 @@ def _analyze_forecast(fdf):
         t["travel"].append("大风天气远离广告牌/临时搭建物；高空作业暂停。")
         t["agri"].append("加固设施农业骨架；收起晾晒物；检查禽畜舍牢固性。")
 
-    if precip_days == 0 and len(hot) > 0:
+    if precip_days == 0 and len(hot) > 0 and fdf["precipitation"].notna().all():
         t["agri"].append("高温少雨天气：增加灌溉频次，严防干旱；旱地作物覆盖保墒。")
 
     if warm_nights > 0:

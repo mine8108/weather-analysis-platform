@@ -32,6 +32,8 @@ token 分层
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Dict
 
 # ============================================================
@@ -257,11 +259,11 @@ STATIC_TOKENS: Dict[str, str] = {
     "radius-lg": "20px",
     "transition": "200ms cubic-bezier(0.22, 0.8, 0.36, 1)",
     "font-ui": (
-        "-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, "
-        "'PingFang SC', 'Microsoft YaHei', sans-serif"
+        "-apple-system, BlinkMacSystemFont, 'Segoe UI', "
+        "'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', DengXian, sans-serif"
     ),
     "font-mono": "'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace",
-    "font-aether-ui": "'Quicksand', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif",
+    "font-aether-ui": "'Quicksand', 'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', DengXian, system-ui, sans-serif",
     "font-display": "'Fraunces', 'ZCOOL KuaiLe', 'Songti SC', serif",
     "font-temp": "'Baloo 2', 'Quicksand', sans-serif",
 }
@@ -366,8 +368,24 @@ def warn_color(level: str, dark: bool | None = None) -> str:
     return tokens_for(is_dark() if dark is None else dark)[warn_token(level)]
 
 
+_request_theme = ContextVar("chart_theme", default=None)
+
+
+@contextmanager
+def chart_theme_context(dark):
+    """Isolate API chart colors without requiring a Streamlit session."""
+    token = _request_theme.set(bool(dark))
+    try:
+        yield
+    finally:
+        _request_theme.reset(token)
+
+
 def is_dark() -> bool:
     """当前是否暗色。独立于 ``theme_aether``，避免模块间循环导入。"""
+    theme = _request_theme.get()
+    if theme is not None:
+        return theme
     try:
         import streamlit as st
 

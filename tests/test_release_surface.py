@@ -137,7 +137,7 @@ def test_gate_scripts_have_standalone_runners():
 
 def test_no_unverifiable_standard_years_in_user_facing_text():
     """用户可见文案不得声称无法核实的标准年份。"""
-    for rel in ("app.py", "modules/visualizer.py", "modules/analyzer.py",
+    for rel in ("legacy_app.py", "modules/visualizer.py", "modules/analyzer.py",
                 "modules/nwp_forecast.py", "modules/reporter.py"):
         text = _read(rel)
         for bad in ("GB 3095-2026", "HJ 633-2026"):

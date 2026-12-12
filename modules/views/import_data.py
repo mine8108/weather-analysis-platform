@@ -1,9 +1,8 @@
 """Thin data-import page, preserving existing loader and quality contracts."""
-import pandas as pd
 import streamlit as st
 from modules.data_loader import (merge_manual_rows, render_file_upload_section,
     render_manual_input_section, render_api_section, render_template_download)
-from modules.data_quality import (render_quality_report, range_check, temporal_consistency_check, completeness_check)
+from modules.data_quality import render_quality_report, collect_issues
 from modules.ui.shell import page_heading
 from modules.ui.table import render_table
 from config import FIELD_LABELS
@@ -93,7 +92,7 @@ def render_import_page(safe_render, adopt_dataset, navigate_to, render_summary):
         st.markdown("#### 数据预览与质量检查")
         df = st.session_state.get("df")
         if df is not None:
-            issues = range_check(df) + temporal_consistency_check(df) + completeness_check(df)
+            issues = collect_issues(df)
             cols = st.columns(4)
             cols[0].metric("成功读取", f"{len(df):,} 条")
             cols[1].metric("已识别字段", f"{len(df.columns)} 项")
@@ -106,7 +105,7 @@ def render_import_page(safe_render, adopt_dataset, navigate_to, render_summary):
             # 数据质量控制：导入后默认显示（R-09 接入）。
             # 返回的百分制评分写入 session_state，供报告导出与摘要卡复用；
             # 原实现该键恒为 0.0，Word 报告里的「质量评分」一直是 0 分。
-            _qr = _safe_render("导入-质控", render_quality_report, df, compact=True)
+            _qr = _safe_render("导入-质控", render_quality_report, df, compact=True, issues=issues)
             if _qr:
                 st.session_state["quality_score"] = _qr[0]
 

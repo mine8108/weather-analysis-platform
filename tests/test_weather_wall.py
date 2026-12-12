@@ -392,11 +392,11 @@ class TestCityPrefs:
 # ============================================================
 # 六、AppTest 集成：封面渲染 + 需求 2 切换
 # ============================================================
-APP_FILE = str(Path(__file__).resolve().parent.parent / "app.py")
+APP_FILE = str(Path(__file__).resolve().parent.parent / "legacy_app.py")
 
 
 def _make_app_test(monkeypatch, with_df: bool):
-    """启动 app.py：登录态 + mock 网络/云端，返回 AppTest 实例。"""
+    """启动 legacy_app.py：登录态 + mock 网络/云端，返回 AppTest 实例。"""
     from streamlit.testing.v1 import AppTest
     import requests
     import db as db_mod

@@ -1,5 +1,5 @@
 @font-face{font-family:WeatherSymbols;src:url('__MATERIAL_FONT_URL__') format('woff2');font-display:block}
-.wc-root{--ink:#172e58;--muted:#7486a7;--surface:rgba(255,255,255,.88);--line:#e0e7f2;--accent:#1766ee;--soft:#edf3fd;font-family:'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif;color:var(--ink);width:100%;box-sizing:border-box}
+.wc-root{--ink:#172e58;--muted:#7486a7;--surface:rgba(255,255,255,.88);--line:#e0e7f2;--accent:#1766ee;--soft:#edf3fd;font-family:'Segoe UI','Noto Sans SC','Source Han Sans SC','PingFang SC',DengXian,sans-serif;color:var(--ink);width:100%;box-sizing:border-box}
 .wc-root[data-theme=dark]{--ink:#e3ecff;--muted:#a6b7d4;--surface:#1b2941;--line:#334663;--soft:#233651;--accent:#91bdff}
 .wc-root *{box-sizing:border-box}
 .wc-root button,.wc-root input{font:inherit}
@@ -43,7 +43,7 @@
 .wc-active{position:absolute;right:13px;top:13px;z-index:3;display:flex;align-items:center;gap:4px;border-radius:18px;padding:5px 9px;background:rgba(225,240,255,.9);color:#2469c6;font-size:12px;pointer-events:none}
 .wc-active .wc-icon{font-size:16px}
 .wc-main-values{display:flex;align-items:center;gap:20px;margin-top:15px;position:relative;z-index:3;pointer-events:none}
-.wc-temperature{font-family:'Segoe UI','Microsoft YaHei',sans-serif;font-size:52px;font-weight:650;line-height:1;letter-spacing:-2px}
+.wc-temperature{font-family:'Segoe UI','Noto Sans SC','PingFang SC',DengXian,sans-serif;font-size:52px;font-weight:650;line-height:1;letter-spacing:-2px}
 .wc-conditions{display:flex;flex-direction:column;gap:4px}
 .wc-condition{font-size:20px;font-weight:600}
 .wc-high-low{font-size:16px;opacity:.96}

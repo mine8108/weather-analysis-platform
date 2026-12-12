@@ -1,10 +1,10 @@
 -- ============================================================
 -- 气象平台数据库结构 + 行级安全（RLS）策略
 -- 在 Supabase 控制台 → SQL Editor 中执行本文件（可重复执行）。
--- 说明：本文件在原有 datasets 表基础上，新增了
---   profiles（用户档案/配额）、invite_codes（邀请码）、
---   以及若干 SECURITY DEFINER 函数。
+-- 全量安装使用单个事务。获取锁超时或关键约束验证失败时，回滚并检查原因。
 -- ============================================================
+begin;
+set local lock_timeout = '4s';
 
 -- ============================================================
 -- 1. 数据集表（已有，保留）
@@ -33,24 +33,17 @@ begin
             add constraint datasets_name_len_check
             check (char_length(name) between 1 and 200) not valid;
     end if;
-    begin
-        alter table public.datasets validate constraint datasets_name_len_check;
-    exception when others then
-        -- 历史超长行会让验证失败；约束保持 NOT VALID，仍然约束新写入。
-        raise warning 'datasets.name 长度约束未能验证：%', sqlerrm;
-    end;
+    alter table public.datasets validate constraint datasets_name_len_check;
 end $$;
 
 alter table public.datasets enable row level security;
--- 安全修复（SEC-17）：anon 不应持有任何业务表权限，RLS 之外再加表级防线
-revoke all on public.datasets from anon;
-
+-- 各表授权在第 9.5 节集中声明，避免旧默认授权残留。
 drop policy if exists "datasets_owner_only" on public.datasets;
 create policy "datasets_owner_only"
     on public.datasets
-    for all
-    using (auth.uid() = user_id)
-    with check (auth.uid() = user_id);
+    for all to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
 
 create or replace function public.set_updated_at()
 returns trigger language plpgsql
@@ -80,19 +73,16 @@ create table if not exists public.profiles (
 );
 
 alter table public.profiles enable row level security;
--- 安全修复（SEC-17）：anon 不应持有任何业务表权限
-revoke all on public.profiles from anon;
 
 drop policy if exists "profiles_select_self" on public.profiles;
 create policy "profiles_select_self"
-    on public.profiles for select using (auth.uid() = user_id);
+    on public.profiles for select to authenticated
+    using ((select auth.uid()) = user_id);
 
 -- 安全修复（P0-3）：撤销用户对自己 profiles 行的更新权限。
 -- 原策略 with check 只锁了 role，未锁 storage_quota_bytes，登录用户可直接
 -- UPDATE 把自己配额改成任意值，从而架空 save_dataset 里的服务端配额强制。
 drop policy if exists "profiles_update_self" on public.profiles;
-revoke update on public.profiles from authenticated, anon;
-grant update on public.profiles to service_role;
 
 -- 服务角色（触发器/管理员）插入：with check(true) 让触发器可写入
 -- 安全修复（P2-1）：策略限定 to service_role，避免匿名/登录角色也能插行
@@ -125,31 +115,34 @@ alter table public.invite_codes
         default (now() + interval '7 days'),
     add column if not exists revoked_at timestamptz;
 
--- 已有旧表的外键可能是 ON DELETE RESTRICT（默认），删除用户时会阻塞；
--- 以下把现存的两个外键约束重建为 ON DELETE CASCADE，
--- 删除用户时一并删除其生成/使用过的邀请码，之后控制台可直接删除。
+-- 只修复非级联的历史外键，避免每次安装都重新扫描表。
 do $$
+declare
+    col text;
+    fk text;
 begin
-    alter table public.invite_codes
-        drop constraint if exists invite_codes_created_by_fkey,
-        drop constraint if exists invite_codes_used_by_fkey;
-    alter table public.invite_codes
-        add constraint invite_codes_created_by_fkey
-            foreign key (created_by) references auth.users(id) on delete cascade,
-        add constraint invite_codes_used_by_fkey
-            foreign key (used_by) references auth.users(id) on delete cascade;
-exception
-    -- 修复 R-20：原来 here 用 `when others then null` 静默吞掉失败，
-    -- 迁移没生效也无从察觉；改为发出 warning，可重复执行的性质不变。
-    when others then
-        raise warning '邀请码外键迁移未完成（可忽略，若外键已正确则无需处理）：%', sqlerrm;
+    foreach col in array array['created_by', 'used_by'] loop
+        fk := 'invite_codes_' || col || '_fkey';
+        if not exists (
+            select 1 from pg_constraint
+            where conrelid = 'public.invite_codes'::regclass and conname = fk
+              and contype = 'f' and confrelid = 'auth.users'::regclass
+              and confdeltype = 'c' and convalidated
+              and conkey = array[(select attnum from pg_attribute
+                                  where attrelid = 'public.invite_codes'::regclass and attname = col)]
+              and confkey = array[(select attnum from pg_attribute
+                                   where attrelid = 'auth.users'::regclass and attname = 'id')]
+        ) then
+            execute format('alter table public.invite_codes drop constraint if exists %I', fk);
+            execute format('alter table public.invite_codes add constraint %I
+                            foreign key (%I) references auth.users(id) on delete cascade', fk, col);
+        end if;
+    end loop;
 end $$;
 
 alter table public.invite_codes enable row level security;
 -- 不创建任何面向 anon/authenticated 的 policy：
 -- 即默认拒绝直接读取，只能通过下方 SECURITY DEFINER 函数访问。
--- 安全修复（SEC-21）：同时收回表级权限，作为 RLS 之外的第二道防线。
-revoke all on public.invite_codes from anon, authenticated;
 
 -- ============================================================
 -- 4. 触发器：新 auth 用户自动建 profiles 行（带默认配额）
@@ -158,7 +151,7 @@ create or replace function public.handle_new_user()
 returns trigger
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 begin
     insert into public.profiles (user_id, role, storage_quota_bytes)
@@ -192,7 +185,6 @@ create table if not exists public.schema_version (
 
 alter table public.schema_version enable row level security;
 -- 不建客户端策略：只有 service_role 与函数 owner 能读。
-revoke all on public.schema_version from anon, authenticated;
 
 -- 版本号在文件末尾统一写入（第 12 节）：第 9 节的一次性配额迁移需要读到
 -- 升级前的版本号；若在这里提前写成新版本，迁移会被误判为已完成。
@@ -207,7 +199,6 @@ create table if not exists public.admin_audit_log (
 );
 
 alter table public.admin_audit_log enable row level security;
-revoke all on public.admin_audit_log from anon, authenticated;
 
 -- ============================================================
 -- 5. 邀请码校验 / 认领 / 核销函数（SECURITY DEFINER）
@@ -219,7 +210,7 @@ create or replace function public.is_invite_code_valid(p_code text)
 returns boolean
 language sql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
     select exists (
         select 1 from public.invite_codes
@@ -239,7 +230,7 @@ create or replace function public.claim_invite_code(p_code text)
 returns boolean
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_count int;
@@ -264,10 +255,10 @@ create or replace function public.release_invite_code(p_code text)
 returns void
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 begin
-    if auth.role() <> 'service_role' then
+    if auth.role() is distinct from 'service_role' then
         return;
     end if;
     update public.invite_codes
@@ -277,32 +268,23 @@ end;
 $$;
 
 -- 核销邀请码：把已认领的码绑定到新用户，返回是否成功。
--- 安全修复（P-04）：调用者身份绑定——service_role 放行；
--- 已登录用户必须 p_user_id = auth.uid()（防止匿名核销任意码、防止替他人消费）。
--- 兼容性说明：不要求 used_at 非空，以便尚未升级的客户端（只调 is_valid +
--- consume、不走 claim）仍能正常核销；原子性由 claim_invite_code 保证。
+-- 仅服务端可核销，且认领必须仍在有效期内。
 create or replace function public.consume_invite_code(p_code text, p_user_id uuid)
 returns boolean
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_count int;
 begin
-    -- 安全修复（SEC-22）：p_user_id 为 NULL 时 `auth.uid() <> NULL` 结果是 NULL，
-    -- IF 会按 false 继续执行并返回 true；这里显式拒绝。
-    if p_user_id is null then
-        return false;
-    end if;
-    -- 身份校验：service_role 直接放行；否则必须是已登录用户本人
-    if auth.role() <> 'service_role'
-       and (auth.uid() is null or auth.uid() <> p_user_id) then
+    if p_user_id is null or auth.role() is distinct from 'service_role' then
         return false;
     end if;
     update public.invite_codes
        set used_by = p_user_id
      where code = p_code
+       and used_at >= now() - interval '15 minutes'
        and used_by is null
        and revoked_at is null
        and (expires_at is null or expires_at > now());
@@ -333,10 +315,10 @@ create or replace function public.get_storage_usage(p_user_id uuid)
 returns bigint
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 begin
-    if auth.role() <> 'service_role'
+    if auth.role() is distinct from 'service_role'
        and (auth.uid() is null or auth.uid() <> p_user_id) then
         return 0;
     end if;
@@ -351,12 +333,12 @@ create or replace function public.get_storage_quota(p_user_id uuid)
 returns bigint
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_quota bigint;
 begin
-    if auth.role() <> 'service_role'
+    if auth.role() is distinct from 'service_role'
        and (auth.uid() is null or auth.uid() <> p_user_id) then
         return 10485760; -- 返回默认配额，不泄露他人真实配额
     end if;
@@ -377,9 +359,7 @@ grant execute on function public.get_storage_quota(uuid) to authenticated, servi
 -- 7. gfs_cache：GFS 预报跨用户 / 跨重启共享缓存
 --    目的：多人查同一坐标时只打一次 Open-Meteo，降低 429 限流概率。
 --    该表为共享缓存层（非敏感数据）。
---    安全修复（P-01）：写收紧为仅登录用户，且 data_json 单行大小受限（100KB）。
---    安全修复（P2-3）：读不再对匿名开放；写入与更新限定为「自己创建的行」，
---    防止任一登录用户覆盖他人缓存（投毒）；新增 24 小时过期行清理策略。
+--    读写均通过服务端 RPC，读取窗口 1 小时，写入时清理 6 小时前的数据。
 -- ============================================================
 create table if not exists public.gfs_cache (
     cache_key   text primary key,
@@ -410,7 +390,8 @@ alter table public.gfs_cache enable row level security;
 -- 枚举他人查询过的坐标。读取改为按精确 key 调 get_gfs_cache。
 drop policy if exists "gfs_cache_public_read" on public.gfs_cache;
 drop policy if exists "gfs_cache_auth_read" on public.gfs_cache;
-revoke select on public.gfs_cache from authenticated, anon;
+drop policy if exists "gfs_cache_public_write" on public.gfs_cache;
+drop policy if exists "gfs_cache_public_update" on public.gfs_cache;
 
 -- 安全修复（S3）：写与删除全部收回。旧策略只校验 created_by 与 100KB，
 -- 不校验 key 与坐标、数据内容，任意登录用户都能给别人的键投毒；而且
@@ -419,7 +400,6 @@ revoke select on public.gfs_cache from authenticated, anon;
 drop policy if exists "gfs_cache_auth_write" on public.gfs_cache;
 drop policy if exists "gfs_cache_auth_update" on public.gfs_cache;
 drop policy if exists "gfs_cache_prune" on public.gfs_cache;
-revoke insert, update, delete on public.gfs_cache from authenticated, anon;
 
 -- 写入只允许应用服务端。RPC 内仍校验 key、坐标与数据形状，但登录用户没有
 -- 执行权，因此无法直接伪造一份看起来合理的缓存。HMAC 只在签名方与写库方
@@ -437,7 +417,7 @@ create or replace function public.put_gfs_cache(
 returns boolean
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_uid uuid := auth.uid();
@@ -447,7 +427,7 @@ declare
 begin
     -- 应用服务端用 service_role 写入；唯一合法调用方就是 service_role。
     -- 安全修复（SEC-18）：原判断对 authenticated 也会放行，唯一屏障只剩执行权。
-    if auth.role() <> 'service_role' then
+    if auth.role() is distinct from 'service_role' then
         return false;
     end if;
     if p_key is null or left(p_key, 13) <> 'gfs_fc_cache_'
@@ -534,7 +514,7 @@ create or replace function public.get_gfs_cache(p_key text)
 returns jsonb
 language sql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
     select data_json
       from public.gfs_cache
@@ -564,7 +544,7 @@ create or replace function public.save_dataset(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_uid uuid := auth.uid();
@@ -629,10 +609,6 @@ $$;
 -- 安全修复（P2-2）：先收回默认的 PUBLIC 执行权，再按需授予
 revoke execute on function public.save_dataset(uuid, text, text) from public, anon;
 grant execute on function public.save_dataset(uuid, text, text) to authenticated, service_role;
-
--- 配额强制的关键：撤销 authenticated 对 datasets 的直插/直改权限
--- （保留 select/delete 的 RLS 策略；写入一律经 save_dataset 函数）
-revoke insert, update on public.datasets from authenticated;
 
 -- ============================================================
 -- 9. 读图配额：按用户、按天的次数与 token 双维度限制
@@ -706,8 +682,6 @@ create table if not exists public.vision_calls (
     created_at timestamptz not null default now()
 );
 alter table public.vision_calls enable row level security;
-revoke all on public.vision_calls from public, anon, authenticated;
-grant all on public.vision_calls to service_role;
 
 alter table public.vision_usage enable row level security;
 
@@ -716,18 +690,14 @@ drop policy if exists "vision_usage_select_self" on public.vision_usage;
 create policy "vision_usage_select_self"
     on public.vision_usage for select
     to authenticated
-    using (auth.uid() = user_id);
-
-revoke insert, update, delete on public.vision_usage from authenticated, anon;
--- 安全修复（SEC-17）：anon 连只读也不需要，收回剩余 SELECT
-revoke select on public.vision_usage from anon;
+    using ((select auth.uid()) = user_id);
 
 -- 9.1 查询今日配额状态（只读，不改计数）
 create or replace function public.get_vision_quota()
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_uid      uuid := auth.uid();
@@ -775,7 +745,7 @@ create or replace function public.begin_vision_call()
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_uid      uuid := auth.uid();
@@ -854,7 +824,7 @@ create or replace function public.record_vision_usage(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_uid uuid := auth.uid();
@@ -896,7 +866,7 @@ revoke execute on function public.record_vision_usage(bigint, bigint, bigint, bi
 -- 只有可信服务端可结算，避免用户伪造零用量释放预算。
 create or replace function public.settle_vision_call(
     p_call_id uuid, p_prompt bigint, p_completion bigint, p_reasoning bigint, p_total bigint)
-returns jsonb language plpgsql security definer set search_path = public, pg_temp
+returns jsonb language plpgsql security definer set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_call public.vision_calls%rowtype;
@@ -916,6 +886,9 @@ begin
     -- 和 begin 保持相同锁顺序，幂等且按原始调用日结算。
     perform 1 from public.profiles where user_id = v_uid for update;
     select * into v_call from public.vision_calls where id = p_call_id for update;
+    if not found then
+        return jsonb_build_object('ok', false, 'error', 'unknown call');
+    end if;
     if v_call.settled then
         return jsonb_build_object('ok', true, 'already_settled', true);
     end if;
@@ -928,7 +901,11 @@ begin
            prompt_tokens = prompt_tokens + v_p,
            completion_tokens = completion_tokens + v_c,
            reasoning_tokens = reasoning_tokens + v_r, updated_at = now()
-     where user_id = v_call.user_id and day = v_call.day;
+     where user_id = v_call.user_id and day = v_call.day
+       and reserved_tokens >= v_call.budget;
+    if not found then
+        return jsonb_build_object('ok', false, 'error', 'missing reservation');
+    end if;
     update public.vision_calls set settled = true, charged_tokens = v_t where id = p_call_id;
     return jsonb_build_object('ok', true, 'charged_tokens', v_t, 'day', v_call.day);
 end;
@@ -960,13 +937,12 @@ create table if not exists public.outbound_usage (
 
 alter table public.outbound_usage enable row level security;
 -- 计数只经函数改动，客户端不直接读写
-revoke all on public.outbound_usage from anon, authenticated;
 
 create or replace function public.begin_outbound_call()
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_uid    uuid := auth.uid();
@@ -986,23 +962,21 @@ begin
        for update;
     v_limit := coalesce(v_limit, 200);
 
+    -- 持有同一用户的档案行锁，拒绝时不再先加一又减一，也不创建零用量行。
+    select coalesce((select calls from public.outbound_usage
+                     where user_id = v_uid and day = v_day), 0) into v_used;
+    if v_used >= v_limit then
+        return jsonb_build_object(
+            'ok', true, 'allowed', false,
+            'message', format('今日外部数据请求次数已用完（%s 次），次日 0 点重置。', v_limit),
+            'used', v_used, 'limit', v_limit);
+    end if;
     insert into public.outbound_usage (user_id, day, calls)
     values (v_uid, v_day, 1)
     on conflict (user_id, day) do update
         set calls = public.outbound_usage.calls + 1,
             updated_at = now()
     returning calls into v_used;
-
-    if v_used > v_limit then
-        -- 超额请求不消耗额度，避免并发把计数越推越高
-        update public.outbound_usage
-           set calls = greatest(calls - 1, 0)
-         where user_id = v_uid and day = v_day;
-        return jsonb_build_object(
-            'ok', true, 'allowed', false,
-            'message', format('今日外部数据请求次数已用完（%s 次），次日 0 点重置。', v_limit),
-            'used', greatest(v_used - 1, 0), 'limit', v_limit);
-    end if;
 
     return jsonb_build_object(
         'ok', true, 'allowed', true, 'used', v_used, 'limit', v_limit);
@@ -1013,6 +987,30 @@ revoke execute on function public.begin_outbound_call() from public, anon;
 grant execute on function public.begin_outbound_call() to authenticated, service_role;
 
 -- ============================================================
+-- 9.5 业务表与审计序列的授权清单。旧库与关闭默认授权的新库使用同一组客户端权限。
+-- 不改变其他应用或未来对象的默认权限。
+revoke all on public.datasets, public.profiles, public.invite_codes,
+    public.gfs_cache, public.vision_usage, public.vision_calls,
+    public.admin_audit_log, public.schema_version, public.outbound_usage
+    from public, anon, authenticated;
+grant select, delete on public.datasets to authenticated;
+grant select on public.profiles, public.vision_usage to authenticated;
+
+-- 管理面板检查表结构、读取用量、生成或作废邀请码、调整配额、追加审计。
+grant select on public.datasets, public.profiles, public.invite_codes,
+    public.gfs_cache, public.vision_usage, public.admin_audit_log to service_role;
+grant insert, update on public.invite_codes to service_role;
+grant update on public.profiles to service_role;
+grant insert on public.admin_audit_log to service_role;
+do $$
+declare
+    seq regclass := pg_get_serial_sequence('public.admin_audit_log', 'id')::regclass;
+begin
+    execute format('revoke all on sequence %s from public, anon, authenticated', seq);
+    execute format('grant usage on sequence %s to service_role', seq);
+end $$;
+
+-- ============================================================
 -- 10. 安全自检：把线上 RLS、函数执行权、表级写权限汇总成 jsonb
 --    管理员面板解锁后调用，与仓库声明的边界逐项比对。只授予 service_role，
 --    避免把安全配置暴露给普通登录用户。
@@ -1021,7 +1019,7 @@ create or replace function public.security_selfcheck()
 returns jsonb
 language sql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, pg_temp
 as $$
     select jsonb_build_object(
         'schema_version', (select version from public.schema_version where id = 1),
@@ -1072,7 +1070,8 @@ as $$
               from (
                   select p.proname,
                          jsonb_build_object(
-                             'security_definer', bool_or(p.prosecdef),
+                             'signatures', count(*),
+                             'security_definer', bool_and(p.prosecdef),
                              'search_path', max(array_to_string(p.proconfig, ','))
                          ) as info
                     from pg_proc p
@@ -1081,11 +1080,20 @@ as $$
                    group by p.proname
               ) df
         ),
+        'audit_sequence_exposed', (
+            select bool_or(has_sequence_privilege(r::name,
+                       pg_get_serial_sequence('public.admin_audit_log', 'id'),
+                       'USAGE, SELECT, UPDATE'))
+              from (values ('anon'), ('authenticated')) as roles(r)
+        ),
         'table_privileges', (
             select coalesce(
                        jsonb_object_agg(
                            t || '.' || r || '.' || pv,
-                           has_table_privilege(r::name, 'public.' || t, pv)),
+                           case when pv = 'MAINTAIN' and current_setting('server_version_num')::int < 170000
+                                then false
+                                else has_table_privilege(r::name, 'public.' || t, pv)
+                           end),
                        '{}'::jsonb)
               from (values ('datasets'), ('profiles'), ('invite_codes'),
                            ('gfs_cache'), ('vision_usage'), ('vision_calls'),
@@ -1093,7 +1101,8 @@ as $$
                            ('outbound_usage')) as tabs(t)
              cross join (values ('anon'), ('authenticated')) as roles(r)
              cross join (values ('SELECT'), ('INSERT'), ('UPDATE'),
-                          ('DELETE')) as privs(pv)
+                          ('DELETE'), ('TRUNCATE'), ('REFERENCES'),
+                          ('TRIGGER'), ('MAINTAIN')) as privs(pv)
         )
     );
 $$;
@@ -1158,12 +1167,7 @@ begin
                 'alter table %s add constraint %I check (%s) not valid',
                 c.tbl, c.cname, c.expr);
         end if;
-        begin
-            execute format('alter table %s validate constraint %I',
-                           c.tbl, c.cname);
-        exception when others then
-            raise warning 'CHECK 约束 % 未能验证：%', c.cname, sqlerrm;
-        end;
+        execute format('alter table %s validate constraint %I', c.tbl, c.cname);
     end loop;
 end $$;
 
@@ -1174,7 +1178,9 @@ end $$;
 --     重跑会重新执行迁移，符合预期。
 -- ============================================================
 insert into public.schema_version (id, version)
-values (1, '2026-10-23')
+values (1, '2026-12-12')
 on conflict (id) do update
     set version = excluded.version,
         applied_at = now();
+
+commit;

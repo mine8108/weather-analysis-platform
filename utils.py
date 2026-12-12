@@ -5,7 +5,6 @@ import hashlib
 import time
 
 import requests
-import streamlit as st
 import pandas as pd
 
 
@@ -15,6 +14,7 @@ def supabase_secrets_ready() -> bool:
     只做 secrets 预检，不创建客户端、不触发 st.stop。缓存与偏好持久化共用
     这一处判断，避免每个模块各写一份 try/except。
     """
+    import streamlit as st
     try:
         return bool(str(st.secrets.get("SUPABASE_URL", "")).strip()) and bool(
             str(st.secrets.get("SUPABASE_ANON_KEY", "")).strip()
@@ -34,6 +34,7 @@ def _safe_toast(body, icon=None):
     符号、:shortcode: 写法）会抛 StreamlitAPIException 并使整页崩溃。此处捕获该
     异常并降级为无 icon 重试，让非法 icon 永不冒泡到线上。
     """
+    import streamlit as st
     try:
         st.toast(body, icon=icon)
     except st.errors.StreamlitAPIException:
@@ -60,6 +61,7 @@ def tab_fingerprint_match(tab_name, df):
     """检查 Tab 的 DataFrame 是否与上次相同（用于避免重复渲染）"""
     fp = df_fingerprint(df)
     key = f"_tab_fp_{tab_name}"
+    import streamlit as st
     last = st.session_state.get(key, "")
     if last == fp:
         return False  # 相同，不需要重绘
@@ -114,13 +116,15 @@ def retry_with_backoff(max_retries=3, base_delay=2, backoff_factor=2, max_delay=
     def decorator(func):
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
+            import streamlit as st
             last_error = None
-            cache_key = _api_cache_key(func, args, kwargs)
+            cache_key = _api_cache_key(func, args, kwargs) if fallback else None
             for attempt in range(1, max_retries + 1):
                 try:
                     result = func(*args, **kwargs)
                     # 成功时写入缓存（键含参数指纹）
-                    st.session_state[cache_key] = result
+                    if fallback:
+                        st.session_state[cache_key] = result
                     return result
                 except Exception as e:
                     last_error = e
@@ -164,7 +168,7 @@ def retry_with_backoff(max_retries=3, base_delay=2, backoff_factor=2, max_delay=
                                 f"{str(e)[:200]}"
                             )
             # 全部重试失败，降级（只复用同一参数集的缓存）
-            cached = st.session_state.get(cache_key)
+            cached = st.session_state.get(cache_key) if fallback else None
             if fallback and cached is not None:
                 st.warning("请求失败，使用同一请求的上次缓存数据（可能过期）。")
                 return cached
@@ -179,6 +183,7 @@ def retry_with_backoff(max_retries=3, base_delay=2, backoff_factor=2, max_delay=
 
 def go_back(fallback=0):
     """从导航栈弹出上一级 Tab 并跳转，栈空时跳到 fallback"""
+    import streamlit as st
     stack = st.session_state.get("_nav_stack", [])
     if stack:
         st.session_state["active_tab"] = stack.pop()

@@ -1,21 +1,22 @@
 """
-数据导入模块：CSV/Excel 文件上传、手动录入、API 获取、模板下��
+数据导入模块：CSV/Excel 文件上传、手动录入、API 获取、模板下载
 """
 
 import hashlib
-import re
 from collections import OrderedDict
 from datetime import datetime, timedelta
-from io import StringIO, BytesIO
-import sys
 import os
-import zipfile
 
 import pandas as pd
 import numpy as np
 import streamlit as st
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from modules.observation_io import (
+    _MAX_UPLOAD_BYTES, _MAX_XLSX_UNCOMPRESSED, _MAX_ROWS, _MAX_COLS, _MAX_CELLS,
+    _check_shape, _check_xlsx_bomb, _read_csv_content, _detect_multi_col_date,
+    _scan_content_pattern, _DATE_PATTERNS, _safe_source_name, merge_manual_rows,
+    read_excel_content, weather_frame,
+)
 from config import FIELD_ALIASES, STANDARD_FIELDS
 from utils import retry_with_backoff, safe_error_text, check_response_size
 from modules.era5_guide import render_era5_guide
@@ -23,15 +24,6 @@ from modules.quota import take_outbound
 from modules.ui.table import render_table
 from modules.ui.downloads import download_button
 
-
-# 安全修复（P-07）：上传资源限制
-_MAX_UPLOAD_BYTES = 20 * 1024 * 1024            # 单文件原始大小上限 20MB
-_MAX_XLSX_UNCOMPRESSED = 50 * 1024 * 1024       # xlsx 解压后体积上限 50MB（防 zip 炸弹）
-# 安全修复（SEC-03）：结构上限。只有字节上限时，20MB 的高列/高行文件
-# 仍可把单进程 worker 占满数分钟并触发 OOM。
-_MAX_ROWS = 200_000
-_MAX_COLS = 200
-_MAX_CELLS = 2_000_000
 
 # 解析结果缓存（按内容 sha256），避免「跳过向导」模式下每次 rerun 重新解析。
 _PARSE_CACHE = OrderedDict()
@@ -52,41 +44,12 @@ def _cache_store(key, df):
         _PARSE_CACHE.popitem(last=False)
 
 
-def _check_shape(df) -> None:
-    """行/列/单元格上限校验（SEC-03）。"""
-    if df is None:
-        return
-    rows, cols = df.shape
-    if cols > _MAX_COLS:
-        raise ValueError(f"列数过多（{cols} 列，上限 {_MAX_COLS} 列），请先裁剪数据。")
-    if rows > _MAX_ROWS:
-        raise ValueError(f"行数过多（{rows} 行，上限 {_MAX_ROWS} 行），请先裁剪数据。")
-    if rows * cols > _MAX_CELLS:
-        raise ValueError(
-            f"数据规模过大（{rows * cols} 个单元格，上限 {_MAX_CELLS} 个），请先裁剪数据。"
-        )
-
-
 def _check_upload_size(file) -> None:
     """校验上传文件原始大小（Streamlit 默认 200MB，此处收紧到 20MB 并给出友好提示）。"""
     size = getattr(file, "size", None)
     if size is not None and int(size) > _MAX_UPLOAD_BYTES:
         raise ValueError(
             f"文件过大（{int(size) / 1048576:.1f} MB），上限 {_MAX_UPLOAD_BYTES // 1048576} MB。"
-        )
-
-
-def _check_xlsx_bomb(data: bytes) -> None:
-    """校验 xlsx 解压后体积，防 zip 炸弹（压缩比悬殊的恶意文件耗尽内存）。"""
-    try:
-        z = zipfile.ZipFile(BytesIO(data))
-        total = sum(i.file_size for i in z.infolist())
-    except zipfile.BadZipFile as e:
-        raise ValueError("Excel 文件格式无效（不是有效的 xlsx 文件）。") from e
-    if total > _MAX_XLSX_UNCOMPRESSED:
-        raise ValueError(
-            f"Excel 内容过大（解压后约 {total / 1048576:.0f} MB），"
-            f"上限 {_MAX_XLSX_UNCOMPRESSED // 1048576} MB。"
         )
 
 
@@ -111,29 +74,6 @@ def detect_field_types(df):
 
 
 
-def _read_csv_content(content: bytes) -> pd.DataFrame:
-    """按编码回退解析 CSV（SEC-03：限制 nrows，避免超大文件先全量进内存）。"""
-    from modules.dataset import station_dtypes
-    encodings = ["utf-8-sig", "gb18030", "gbk", "gb2312"]
-    df = None
-    for enc in encodings:
-        try:
-            text = content.decode(enc, errors="strict")
-            columns = pd.read_csv(StringIO(text), nrows=0).columns
-            candidate = pd.read_csv(
-                StringIO(text), nrows=_MAX_ROWS + 1, dtype=station_dtypes(columns),
-            )
-            if len(candidate.columns) >= 1:
-                df = candidate
-                break
-        except (UnicodeError, pd.errors.ParserError, pd.errors.EmptyDataError):
-            continue
-    if df is None:
-        raise ValueError("无法解码 CSV，请保存为 UTF-8 或 GB18030 编码后重试。")
-    # 去除全空行
-    return df.dropna(how="all").reset_index(drop=True)
-
-
 def load_csv(file) -> pd.DataFrame:
     """加载CSV文件，尝试多种编码和分隔符（安全修复 P-07 / SEC-03）。"""
     _check_upload_size(file)
@@ -156,14 +96,7 @@ def load_excel(file) -> pd.DataFrame:
     cached = _cache_lookup(key)
     if cached is not None:
         return cached.copy()
-    _check_xlsx_bomb(data)
-    from modules.dataset import station_dtypes
-    columns = pd.read_excel(BytesIO(data), engine="openpyxl", nrows=0).columns
-    df = pd.read_excel(
-        BytesIO(data), engine="openpyxl", nrows=_MAX_ROWS + 1, dtype=station_dtypes(columns)
-    )
-    df = df.dropna(how="all").reset_index(drop=True)
-    _check_shape(df)
+    df = read_excel_content(data)
     _cache_store(key, df)
     return df.copy()
 
@@ -268,72 +201,6 @@ def parse_timestamp(df):
 
 
 # ---- 辅助函数 ----
-
-def _detect_multi_col_date(df):
-    """检测是否存在 year/month/day/hour 多列组合，返回 (cols, fmt_str) 或 None"""
-    col_map = {}
-    for c in df.columns:
-        cl = c.strip().lower()
-        if cl in ("year", "年", "yyyy"):
-            col_map["year"] = c
-        elif cl in ("month", "月", "mm"):
-            col_map["month"] = c
-        elif cl in ("day", "日", "dd"):
-            col_map["day"] = c
-        elif cl in ("hour", "时", "hh"):
-            col_map["hour"] = c
-
-    # 至少需要 year + month
-    if "year" not in col_map or "month" not in col_map:
-        return None
-
-    cols = [col_map["year"], col_map["month"]]
-    fmt = "{year}-{month:0>2}"
-    if "day" in col_map:
-        cols.append(col_map["day"])
-        fmt += "-{day:0>2}"
-    if "hour" in col_map:
-        cols.append(col_map["hour"])
-        fmt += " {hour:0>2}:00"
-
-    return cols, fmt
-
-
-_DATE_PATTERNS = [
-    (re.compile(r'^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}'), "ISO 日期时间"),
-    (re.compile(r'^\d{4}-\d{2}-\d{2}$'), "ISO 日期"),
-    (re.compile(r'^\d{4}/\d{2}/\d{2}[T ]?\d{2}:\d{2}'), "斜线日期时间"),
-    (re.compile(r'^\d{4}/\d{2}/\d{2}$'), "斜线日期"),
-    (re.compile(r'^\d{12}$'), "紧凑日期时间 YYYYMMDDHHMM"),
-    (re.compile(r'^\d{10}$'), "紧凑日期时间 YYYYMMDDHH"),
-    (re.compile(r'^\d{8}$'), "紧凑日期 YYYYMMDD"),
-]
-
-
-def _scan_content_pattern(df):
-    """扫描所有列的内容，返回 (col_name, 置信度) 或 (None, 0)"""
-    best_col, best_score = None, 0
-    sample_size = min(30, len(df))
-
-    for c in df.columns:
-        # 跳过已经检测过的
-        vals = df[c].dropna().head(sample_size).astype(str)
-        if len(vals) == 0:
-            continue
-
-        matched = 0
-        for v in vals:
-            v = v.strip().strip("'\"")
-            if any(p.search(v) for p, _ in _DATE_PATTERNS):
-                matched += 1
-
-        score = matched / len(vals) if len(vals) > 0 else 0
-        if score > best_score and score >= 0.6:
-            best_score = score
-            best_col = c
-
-    return best_col, best_score
-
 
 def _interactive_time_picker(df, default_col=None):
     """让用户从列表中选择时间列"""
@@ -480,12 +347,6 @@ def _show_time_report(df, method, valid, total):
     st.success(
         f"[时间] {method} | {valid}/{total} 条有效{missing_str}{gap_str} {span}"
     )
-
-
-def _safe_source_name(name, limit=80) -> str:
-    """上传文件名只取可打印字符并截断（SEC-39），避免 Markdown/文档回显污染。"""
-    s = "".join(ch for ch in str(name or "") if ch.isprintable()).strip()
-    return s[:limit] or "未命名"
 
 
 def render_file_upload_section():
@@ -651,36 +512,7 @@ def fetch_open_meteo(lat, lon, start_date, end_date):
     check_response_size(resp)
     data = resp.json()
 
-    if "hourly" not in data:
-        return None, "API 返回异常（可能是该位置或时段无数据），请调整参数后重试。"
-
-    hourly = data["hourly"]
-    df = pd.DataFrame({
-        "timestamp": pd.to_datetime(hourly["time"]),
-        "temperature": hourly["temperature_2m"],
-        "humidity": hourly["relative_humidity_2m"],
-        "pressure": hourly["surface_pressure"],
-        "wind_speed": hourly["wind_speed_10m"],
-        "wind_direction": hourly["wind_direction_10m"],
-        "cloud_cover": hourly["cloud_cover"],
-        "precipitation": hourly["precipitation"],
-        "weather_code": hourly["weather_code"],
-        "visibility": [None] * len(hourly["time"]),
-    })
-
-    # 接入边界使用响应单位校验，兼容历史缓存中的 km/h。
-    units = data.get("hourly_units") or {}
-    wind_unit = units.get("wind_speed_10m", "m/s")
-    if wind_unit not in {"m/s", "km/h"}:
-        return None, f"API 返回不支持的风速单位：{wind_unit}"
-    df["wind_speed"] = pd.to_numeric(df["wind_speed"], errors="coerce")
-    if wind_unit == "km/h":
-        df["wind_speed"] /= 3.6
-    if units.get("cloud_cover", "%") != "%":
-        return None, "API 返回不支持的云量单位"
-    df["cloud_cover"] = pd.to_numeric(df["cloud_cover"], errors="coerce") / 10.0
-    df["station_id"] = f"API({lat:.1f},{lon:.1f})"
-    return df, None
+    return weather_frame(data, lat, lon)
 
 
 @retry_with_backoff(max_retries=2, base_delay=2, backoff_factor=2)
@@ -943,28 +775,3 @@ def render_template_download():
         st.caption("模板包含 timestamp, temperature, pressure, humidity, wind_speed, wind_direction, cloud_cover, visibility, weather_code, precipitation, station_id 等标准字段（下载文件名仍为「气象数据模板.csv」）")
     except FileNotFoundError:
         st.warning("模板文件未找到")
-
-
-def merge_manual_rows(df, manual_df):
-    """把手动录入并入现有数据集，按时间与站点去重，可重复调用。
-
-    修复：旧流程每次渲染导入向导都把 session_state 里的全部手动记录重新
-    concat 进 df，用户返回上一步再前进就会得到重复行。这里以
-    (timestamp, station_id) 为键保留最新一条，重复调用结果不变。
-    """
-    if manual_df is None or manual_df.empty:
-        return df
-    from modules.dataset import canonicalize
-    if df is None or df.empty:
-        merged = canonicalize(manual_df)
-    else:
-        merged = pd.concat([canonicalize(df), canonicalize(manual_df)], ignore_index=True)
-    if "timestamp" in merged.columns:
-        subset = ["timestamp"]
-        if "station_id" in merged.columns:
-            subset.append("station_id")
-        merged = merged.drop_duplicates(subset=subset, keep="last")
-        merged = merged.sort_values("timestamp")
-    else:
-        merged = merged.drop_duplicates(keep="last")
-    return merged.reset_index(drop=True)

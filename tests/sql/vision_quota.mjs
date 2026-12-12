@@ -17,7 +17,34 @@ create function auth.role() returns text language sql stable as
 $$select coalesce(nullif(current_setting('review.role', true), ''), 'authenticated')$$;
 `);
 const schema = readFileSync(new URL('../../sql/schema.sql', import.meta.url), 'utf8');
-await db.exec(schema);
+// Optional rehearsal of the exact deployment delta on a disposable old database.
+if (process.env.WEATHER_BASE_SCHEMA && process.env.WEATHER_PATCH) {
+  await db.exec(readFileSync(process.env.WEATHER_BASE_SCHEMA, 'utf8'));
+  await db.exec(`alter function public.set_updated_at() reset search_path;
+    create policy gfs_cache_public_update on public.gfs_cache for update using (true) with check (true);
+    create policy gfs_cache_public_write on public.gfs_cache for insert with check (true);
+    insert into auth.users values ('00000000-0000-0000-0000-000000000003');
+    update public.profiles set storage_quota_bytes = 0 where user_id='00000000-0000-0000-0000-000000000003';
+  `);
+  await db.exec('begin;\n' + readFileSync(process.env.WEATHER_PATCH, 'utf8') + '\ncommit;');
+  assert.equal((await db.query('select storage_quota_bytes as quota from public.profiles')).rows[0].quota, 0);
+  console.log('PASS: old schema with policy drift upgraded, zero quota preserved');
+} else {
+  await db.exec(schema);
+}
+const check = (await db.query('select public.security_selfcheck() as r')).rows[0].r;
+assert.equal(check.schema_version,'2026-12-12');
+assert.equal(check.policies.length, 4);
+assert.equal(check.audit_sequence_exposed, false);
+assert.deepEqual(Object.keys(check.table_privileges).filter(k => check.table_privileges[k]).sort(),
+  ['datasets.authenticated.DELETE','datasets.authenticated.SELECT','profiles.authenticated.SELECT','vision_usage.authenticated.SELECT']);
+assert.equal(Object.keys(check.table_privileges).length,144);
+assert.ok(Object.values(check.definer_functions).every(f=>f.signatures===1 && f.search_path==='search_path=pg_catalog, pg_temp'));
+console.log('PASS: application grants, trigger and function paths, policies, audit sequence');
+if (process.env.WEATHER_CHECK_OUTPUT) {
+  const {writeFileSync} = await import('node:fs');
+  writeFileSync(process.env.WEATHER_CHECK_OUTPUT, JSON.stringify(check));
+}
 const uid = '00000000-0000-0000-0000-000000000001';
 const uid2 = '00000000-0000-0000-0000-000000000002';
 await db.exec(`insert into auth.users values ('${uid}'), ('${uid2}');
@@ -84,4 +111,25 @@ await db.exec(`insert into public.datasets(user_id,name,csv_text) values ('${uid
 select set_config('review.uid','${uid}',false); set role authenticated;`);
 assert.deepEqual((await db.query('select name from public.datasets')).rows, [{name:'one'}]);
 console.log('PASS: schema rerun preserves custom quotas and dataset RLS isolation');
+const outgoing = () => call('select public.begin_outbound_call() as r');
+await db.exec(`reset role; update public.profiles set outbound_calls_per_day=0 where user_id='${uid}'; set role authenticated;`);
+assert.equal((await outgoing()).allowed, false);
+await db.exec(`reset role; update public.profiles set outbound_calls_per_day=1 where user_id='${uid}'; set role authenticated;`);
+assert.equal((await outgoing()).allowed, true);
+assert.equal((await outgoing()).used, 1);
+const saved = await call("select public.save_dataset(null,'demo','data') as r");
+assert.equal(saved.ok, true);
+assert.equal((await call("select public.save_dataset($1,'demo','edit') as r", [saved.id])).ok, true);
+await db.exec("reset role; set role service_role; select set_config('review.role','service_role',false);");
+await db.exec("insert into public.invite_codes(code) values ('test'); insert into public.admin_audit_log(action) values ('test')");
+const consume = () => call("select public.consume_invite_code('test',$1) as r",[uid]);
+assert.equal(await consume(),false);
+assert.equal(await call("select public.claim_invite_code('test') as r"),true);
+assert.equal(await consume(),true);
+assert.equal(await consume(),false);
+await db.exec(`reset role; insert into public.vision_calls(id,user_id,day,budget)
+  values ('${uid}', '${uid}', current_date - 10, 10);`);
+assert.equal((await settle(uid, 1)).ok,false);
+assert.equal((await db.query('select settled from public.vision_calls where id=$1',[uid])).rows[0].settled,false);
+console.log('PASS: outbound limits, dataset updates, claim consumption and missing reservations');
 await db.close();

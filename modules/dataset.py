@@ -25,6 +25,25 @@ from config import FIELD_ALIASES, FIELD_LABELS
 SCHEMA_VERSION = 2
 LEGACY_VERSION = 1
 HEADER_PREFIX = "#weather_dataset;schema_version="
+TIME_FLAG = "synthetic_time"
+_TIME_NOTES = {
+    "sequence": "日期与小时由行号生成",
+    "date": "时间轴含系统补齐的日期",
+    "mixed": "数据集中含系统生成的时间",
+}
+
+
+def time_note(df):
+    """A mixed dataset stays marked until replaced with dated observations."""
+    value = df.attrs.get(TIME_FLAG) if df is not None else None
+    return _TIME_NOTES.get(value, _TIME_NOTES["mixed"]) if value else ""
+
+
+def inherit_time_basis(frame, previous):
+    # pandas.concat loses attrs when the new record has different metadata.
+    if time_note(previous):
+        frame.attrs[TIME_FLAG] = "mixed"
+
 
 # 历史版本迁移时补齐的规范列名。FIELD_ALIASES 已覆盖大部分输入，
 # 这里兜住大小写与下划线变体，以及归一后可能残留的重复列。
@@ -161,7 +180,12 @@ def to_text(dataset) -> str:
         df = canonicalize(dataset)
         version = SCHEMA_VERSION
     body = "" if df is None or df.empty else df.to_csv(index=False)
-    return "%s%d\n%s" % (HEADER_PREFIX, int(version), body)
+    # Extend the comment, never the CSV columns. Dated datasets keep their old bytes.
+    flag = df.attrs.get(TIME_FLAG) if df is not None else None
+    if flag and flag not in _TIME_NOTES:
+        flag = "mixed"
+    extra = f";synthetic_time={flag}" if flag else ""
+    return f"{HEADER_PREFIX}{int(version)}{extra}\n{body}"
 
 
 def _split_header(text: str):
@@ -170,7 +194,7 @@ def _split_header(text: str):
     first_line, _, rest = text.partition("\n")
     if first_line.startswith(HEADER_PREFIX):
         try:
-            return int(first_line[len(HEADER_PREFIX):].strip() or LEGACY_VERSION), rest
+            return int(first_line[len(HEADER_PREFIX):].partition(";")[0].strip() or LEGACY_VERSION), rest
         except ValueError:
             return LEGACY_VERSION, rest
     return LEGACY_VERSION, text
@@ -193,5 +217,12 @@ def from_text(text: str, source="") -> Dataset:
     columns = pd.read_csv(io.StringIO(body), nrows=0).columns
     df = pd.read_csv(io.StringIO(body), dtype=station_dtypes(columns))
     dataset = migrate(df, version, source=source)
+    header = text.partition("\n")[0]
+    if header.startswith(HEADER_PREFIX):
+        for field in header.split(";")[2:]:
+            key, _, value = field.strip().partition("=")
+            if key == TIME_FLAG:
+                dataset.df.attrs[TIME_FLAG] = value if value in _TIME_NOTES else "mixed"
+                break
     dataset.schema_version = SCHEMA_VERSION
     return dataset

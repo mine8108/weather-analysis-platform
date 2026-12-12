@@ -11,6 +11,9 @@ nwp 的 I/II/III）。本模块把「取哪个数值」与「等级怎么写」�
 
 本模块不 import streamlit，session 读取是函数内的惰性导入。
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from config import (
     COLD_WAVE_WARNING,
     FOG_WARNING,
@@ -30,8 +33,24 @@ THUNDER_WINDOW_HOURS = 6
 DAILY_RAIN_LEVELS = {"红色": 100.0, "橙色": 75.0, "黄色": 50.0, "大雨": 25.0}
 
 
+_request_thresholds = ContextVar("weather_thresholds", default=None)
+
+
+@contextmanager
+def threshold_context(custom):
+    """Bind threshold overrides to this API request, including nested forecast calls."""
+    token = _request_thresholds.set(custom or {})
+    try:
+        yield
+    finally:
+        _request_thresholds.reset(token)
+
+
 def current_custom():
     """当前会话的自定义阈值；无 Streamlit 运行时上下文时返回空 dict。"""
+    selected = _request_thresholds.get()
+    if selected is not None:
+        return selected
     try:
         import streamlit as st
         try:

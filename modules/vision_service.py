@@ -36,6 +36,8 @@ def resolve_config(profile=DEFAULT_PROFILE, secret_getter=None, env_path=None):
             value = secret_getter(name, "")
         return str(value or "").strip()
     def local_value(name):
+        if env_path is False:
+            return ""
         path = Path(env_path) if env_path is not None else ROOT / ".env.local"
         if path.is_file() and not path.is_symlink():
             for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -88,7 +90,7 @@ def report_schema(image_count):
 
 
 def build_prompt(images, note=""):
-    from modules.chart_reader import build_chart_prompt
+    from modules.chart_core import build_chart_prompt
     return build_chart_prompt(images, note) + (
         "\n六段 sections 的 body 合计控制在800—2000字。以去除空白后的Unicode字符数计算，"
         "含标点、数字和字母，不计标题、JSON键名、findings、evidence和limitations。"
@@ -191,8 +193,8 @@ class JobStore:
 
     def submit(self, owner, call_id, cfg, prompt, images, max_tokens, fingerprint):
         from modules.ai_report_model import freeze_images
-        from modules.ai_narrative import _VISION_SYSTEM_PROMPT
-        from modules.chart_reader import image_to_data_url
+        from modules.vision_transport import _VISION_SYSTEM_PROMPT
+        from modules.chart_core import image_to_data_url
         cap = min(int(max_tokens), OUTPUT_CAP)
         if cap <= 0 or not 1 <= len(images) <= 5:
             raise ValueError("本次输出预算或图片数量无效")

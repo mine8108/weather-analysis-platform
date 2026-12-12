@@ -1,0 +1,57 @@
+.vision-page { min-width: 0; overflow-wrap: anywhere; }
+.vision-page .panel, .vision-page .stack { min-width: 0; }
+.vision-page :is(h1,h2,h3,p,figure) { margin: 0; }
+.vision-page h2 { font-size: 1.1rem; }
+.vision-page h3 { font-size: 1rem; margin-block: .65rem; }
+.vision-page p { line-height: 1.75; }
+.vision-page header p, .vision-page .panel > p + p { margin-top: 6px; }
+.vision-page .muted, .vision-page figcaption { font-size: .86rem; }
+.vision-page summary { cursor: pointer; font-weight: 600; }
+.vision-page details[open] > summary { margin-bottom: 14px; }
+.vision-page textarea { line-height: 1.65; resize: vertical; }
+.vision-page :is(textarea,select) { display: block; margin-top: 7px; width: 100%; min-width: 0; }
+.vision-page .v-bar { justify-content: space-between; align-items: center; }
+.v-columns, .v-review, .v-codec { display: grid; gap: 18px; align-items: start; grid-template-columns: minmax(0,1.14fr) minmax(0,1fr); }
+.v-codec { grid-template-columns: minmax(290px,.92fr) minmax(0,1.5fr); }
+.v-columns { align-items: stretch; }
+.vision-page .v-drop, .vision-page .v-await {
+  position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 9px; padding: 34px 14px; min-height: 320px; flex: 1; text-align: center;
+}
+.vision-page .v-drop {
+  cursor: pointer; border: 1px dashed color-mix(in srgb, var(--accent), var(--line) 35%);
+  border-radius: var(--radius); color: var(--accent); background: var(--soft);
+}
+.vision-page .v-drop:is(:hover,:focus-within,.v-hover) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.v-drop span, .vision-page figcaption, .v-metrics span { font-size: .82rem; color: var(--muted); }
+.vision-page .v-drop input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; margin: 0; }
+.v-drop img, .v-await img { height: 74px; max-width: 100%; object-fit: contain; }
+.vision-page .v-drop.v-compact { min-height: 46px; padding: 12px; flex: none; }
+.v-drop.v-compact :is(img,span), .vision-page :empty:is(.v-result,.v-files,.v-progress,.v-quota,.v-gallery,.v-hint,.v-current-proof) { display: none; }
+.vision-page figure img { display: block; margin: 12px auto; width: 100%; max-height: 480px; object-fit: contain; background: white; border-radius: 8px; }
+.vision-page figcaption { line-height: 1.6; }
+.vision-page .v-proof { position: sticky; top: 85px; }
+.v-current-proof, .v-stale, .v-change, .v-quota { background: var(--soft); border-radius: 10px; padding: 13px; font-size: .88rem; line-height: 1.6; }
+.v-current-proof { margin-top: 10px; }
+.v-quota progress { display: block; width: 100%; height: 8px; margin-block: 8px; accent-color: var(--accent); }
+.vision-page .v-generate { width: 100%; min-height: 43px; }
+.v-finding small { color: var(--accent); font-weight: 600; }
+.v-finding { padding-block: 13px; border-top: 1px solid var(--line); }
+.vision-page .v-finding p { margin: 7px 0; }
+.v-finding button { font-size: .85rem; color: var(--accent); }
+.vision-page :is(.v-body,pre) { white-space: pre-wrap; line-height: 1.85; }
+.vision-page pre { overflow-wrap: anywhere; max-height: 430px; overflow: auto; padding: 14px; background: var(--soft); border-radius: 9px; }
+.vision-page .v-codec textarea { font: .96rem/1.75 ui-monospace, Consolas, "Weather UI SC", "Noto Sans SC", "PingFang SC", DengXian, monospace; }
+.v-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; }
+.v-metrics div { padding: 13px 10px; border-radius: 10px; background: var(--soft); }
+.v-metrics strong { display: block; margin-top: 6px; font-size: 1.25rem; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.v-output { min-width: 0; }
+.v-output .table-wrap { overflow-x: auto; }
+@media (max-width: 1040px) {
+  .v-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 850px) {
+  .v-columns, .v-review, .v-codec { grid-template-columns: minmax(0,1fr); }
+  .vision-page .v-proof { position: static; }
+  .vision-page .v-drop, .vision-page .v-await { min-height: 210px; }
+}

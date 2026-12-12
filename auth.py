@@ -372,13 +372,13 @@ def _do_auth(mode: str, email: str, password: str, invite_code: str = ""):
 
 
 def _release_invite_code(sb_admin, code: str) -> None:
-    """释放已认领但未核销的邀请码（建号失败时回滚）。失败静默。"""
+    """释放已认领但未核销的邀请码。失败时由数据库认领超时机制兜底。"""
     if sb_admin is None:
         return
     try:
         sb_admin.rpc("release_invite_code", {"p_code": _hash_invite_code(code)}).execute()
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning("释放邀请码认领失败 err=%s", type(exc).__name__)
 
 
 def _register_with_invite(sb, email: str, password: str, code: str):
@@ -438,8 +438,7 @@ def _register_with_invite(sb, email: str, password: str, code: str):
         return
 
     # 4) 核销（绑定新用户）
-    # consume_invite_code 仅 authenticated/service_role 可调，注册时用户尚未
-    # 登录（anon），故必须由 service_role 客户端调用。
+    # consume_invite_code 仅由 service_role 客户端调用。
     # 安全修复 SEC-09：返回 false 与抛异常同等对待。原实现只处理异常，
     # 码在 claim 与 consume 之间被作废/过期时仍会建号，破坏「一码一账号」。
     consume_error = None
@@ -456,8 +455,15 @@ def _register_with_invite(sb, email: str, password: str, code: str):
         # 否则会留下一个没有消耗邀请码的孤儿账号，破坏「一码一账号」不变量。
         try:
             sb_admin.auth.admin.delete_user(new_uid)
-        except Exception:
-            pass
+        except Exception as exc:
+            # 删除结果不确定时，保留认领并提醒管理员核对，避免立即重复发放。
+            _LOG.error("邀请码核销后无法确认账号回滚 user_id=%s err=%s",
+                       new_uid, type(exc).__name__)
+            st.session_state["auth_error"] = (
+                "邀请码核销失败，账号状态待核实。请联系管理员，暂勿重复注册。"
+            )
+            st.rerun()
+            return
         _release_invite_code(sb_admin, code)
         detail = (_schema_error_msg(consume_error)
                   if consume_error is not None

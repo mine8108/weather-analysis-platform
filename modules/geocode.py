@@ -8,7 +8,7 @@
 - 两个函数均带 st.cache_data 缓存（1 小时），失败返回空列表/None 由调用方降级。
 """
 
-import re
+from modules.city_catalog import _clean_city_name, parse_lat_lon
 
 import streamlit as st
 
@@ -80,17 +80,6 @@ def format_candidate(c: dict) -> str:
 # ============================================================
 # 二、反向：经纬度 → 城市中文名（BigDataCloud）
 # ============================================================
-def _clean_city_name(raw: str | None) -> str:
-    """清洗城市名：去"市/区"等行政后缀，避免卡片上出现「北京市」这种冗余。"""
-    if not raw:
-        return ""
-    s = str(raw).strip()
-    for suf in ("市", "区", "县", "盟", "旗"):
-        if s.endswith(suf) and len(s) > len(suf):
-            return s[: -len(suf)]
-    return s
-
-
 @st.cache_data(ttl=3600, show_spinner=False)
 @retry_with_backoff(max_retries=2, base_delay=1, backoff_factor=2, max_delay=8)
 def reverse_geocode(lat: float, lon: float) -> str:
@@ -118,22 +107,3 @@ def reverse_geocode(lat: float, lon: float) -> str:
         if name:
             return name
     return ""
-
-
-def parse_lat_lon(text: str):
-    """解析 '39.9,116.4' 或 '39.9，116.4' 格式的经纬度输入。
-
-    返回 (lat, lon) 或 None（不匹配）。匹配规则：两个数字，逗号/空格分隔，
-    纬度范围 [-90, 90]，经度范围 [-180, 180]。
-    """
-    text = (text or "").strip().replace("，", ",").replace(" ", ",")
-    parts = [p for p in re.split(r"[,\s]+", text) if p]
-    if len(parts) != 2:
-        return None
-    try:
-        lat, lon = float(parts[0]), float(parts[1])
-    except ValueError:
-        return None
-    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-        return None
-    return lat, lon

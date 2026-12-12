@@ -80,42 +80,27 @@ class _FakeClient:
 # 一、安全自检判定
 # ============================================================
 def _healthy_report():
-    functions = {}
-    for name in backend.ANON_FORBIDDEN_FUNCTIONS:
-        functions[name] = {"anon": False, "authenticated": False}
-    for name in backend.AUTHENTICATED_FORBIDDEN_FUNCTIONS:
-        functions.setdefault(name, {"anon": False, "authenticated": False})
-        functions[name]["authenticated"] = False
-    for name in backend.SERVICE_REQUIRED_FUNCTIONS:
-        functions.setdefault(name, {"anon": False, "authenticated": False})
-        functions[name]["service_role"] = True
-    # save_dataset 是登录用户正常调用的写函数
-    functions["save_dataset"] = {"anon": False, "authenticated": True,
-                                 "service_role": True}
-
-    table_privileges = {}
-    for table in backend.RLS_TABLES:
-        for role in ("anon", "authenticated"):
-            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
-                table_privileges["%s.%s.%s" % (table, role, privilege)] = False
-
+    functions = {
+        name: {"anon": False, "authenticated": name in backend.USER_FUNCTIONS,
+               "service_role": name != "record_vision_usage"}
+        for name in backend.ANON_FORBIDDEN_FUNCTIONS
+    }
+    table_privileges = {
+        f"{table}.{role}.{priv}": role == "authenticated" and priv in backend.USER_GRANTS.get(table, ())
+        for table in backend.RLS_TABLES for role in ("anon", "authenticated")
+        for priv in backend.TABLE_PRIVILEGES
+    }
     policies = [
-        {"table": "datasets", "name": "datasets_owner_only",
-         "roles": ["public"]},
-        {"table": "profiles", "name": "profiles_select_self",
-         "roles": ["public"]},
-        {"table": "profiles", "name": "profiles_insert_service",
-         "roles": ["service_role"]},
-        {"table": "vision_usage", "name": "vision_usage_select_self",
-         "roles": ["authenticated"]},
+        dict(name=name, table=t, cmd=c, roles=r, qual=q, with_check=w)
+        for name, (t, c, r, q, w) in backend.POLICIES.items()
     ]
     definer_functions = {
-        name: {"security_definer": True,
-               "search_path": "search_path=public, pg_temp"}
-        for name in backend.SECURITY_DEFINER_FUNCTIONS
+        name: {"security_definer": name != "set_updated_at", "signatures": 1,
+               "search_path": "search_path=pg_catalog, pg_temp"}
+        for name in functions
     }
-
     return {
+        "audit_sequence_exposed": False,
         "rls": {table: True for table in backend.RLS_TABLES},
         "functions": functions,
         "table_privileges": table_privileges,
@@ -157,6 +142,9 @@ def test_selfcheck_detects_function_grant_problems():
 
 def test_selfcheck_detects_table_write_privilege():
     for key, table, priv in (
+        ("profiles.authenticated.DELETE", "profiles", "DELETE"),
+        ("vision_usage.anon.TRUNCATE", "vision_usage", "TRUNCATE"),
+        ("outbound_usage.authenticated.TRIGGER", "outbound_usage", "TRIGGER"),
         ("gfs_cache.authenticated.INSERT", "gfs_cache", "INSERT"),
         ("gfs_cache.authenticated.SELECT", "gfs_cache", "SELECT"),
         ("admin_audit_log.authenticated.INSERT", "admin_audit_log", "INSERT"),
@@ -189,6 +177,9 @@ def test_selfcheck_detects_policy_and_definer_drift():
     assert any("datasets_owner_only" in p
                for p in backend.selfcheck_problems(report)), report["policies"]
 
+    report = _healthy_report()
+    report["policies"][0]["qual"] = "true"
+    assert any("datasets_owner_only" in p for p in backend.selfcheck_problems(report))
     report = _healthy_report()
     report["policies"].append({"name": "bad_policy", "roles": ["anon"]})
     assert any("bad_policy" in p
@@ -281,7 +272,7 @@ def test_nwp_cache_write_uses_rpc():
     client = _FakeClient(True)
     key = "gfs_fc_cache_v3_1.0000_2.0000_d7_blend"
     with mock.patch.object(nwp_forecast, "st", _fake_streamlit_secrets()), \
-            mock.patch("utils.st", _fake_streamlit_secrets()), \
+            mock.patch("streamlit.secrets", _fake_streamlit_secrets().secrets), \
             mock.patch("auth.get_supabase_admin", return_value=client), \
             mock.patch("auth.get_supabase",
                        side_effect=AssertionError("写入不得使用登录用户客户端")):
@@ -296,7 +287,7 @@ def test_nwp_cache_read_uses_rpc():
     ])
     key = "gfs_fc_cache_v3_1.0000_2.0000_d7_blend"
     with mock.patch.object(nwp_forecast, "st", _fake_streamlit_secrets()), \
-            mock.patch("utils.st", _fake_streamlit_secrets()), \
+            mock.patch("streamlit.secrets", _fake_streamlit_secrets().secrets), \
             mock.patch("auth.get_supabase_admin", return_value=client), \
             mock.patch("auth.get_supabase",
                        side_effect=AssertionError("读取不得使用登录用户客户端")):
@@ -387,17 +378,17 @@ def test_schema_defines_cache_rpc_and_updated_at():
         "gfs_cache_updated_idx",
         "create or replace function public.put_gfs_cache",
         "create or replace function public.get_gfs_cache",
-        "revoke select on public.gfs_cache",
-        "revoke insert, update, delete on public.gfs_cache",
+        'drop policy if exists "gfs_cache_public_write"',
+        'drop policy if exists "gfs_cache_public_update"',
         "create or replace function public.security_selfcheck",
         "grant execute on function public.security_selfcheck() to service_role",
         "revoke execute on function public.security_selfcheck() from public, anon, authenticated;",
         "revoke execute on function public.save_dataset(uuid, text, text) from public, anon;",
         "revoke execute on function public.consume_invite_code(text, uuid) from public, anon, authenticated;",
         "revoke execute on function public.claim_invite_code(text) from public, anon, authenticated;",
-        "revoke all on public.invite_codes from anon, authenticated;",
-        "revoke all on public.datasets from anon;",
-        "set search_path = public, pg_temp",
+        "revoke all on public.datasets, public.profiles, public.invite_codes",
+        "grant select, delete on public.datasets to authenticated;",
+        "set search_path = pg_catalog, pg_temp",
         "from public, anon, authenticated;",
         "to service_role;",
         "datasets_name_len_check",
@@ -409,7 +400,7 @@ def test_schema_defines_cache_rpc_and_updated_at():
         "expires_at is null or expires_at > now()",
         "schema_version",
         "admin_audit_log",
-        "revoke all on public.admin_audit_log",
+        "revoke all on sequence",
         "profiles_role_check",
         "gfs_cache_lat_check",
         "vision_usage_total_check",

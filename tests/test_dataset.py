@@ -121,7 +121,7 @@ def test_db_round_trip_uses_versioned_text(monkeypatch):
 
     monkeypatch.setattr(db, "_user_id", lambda: "u1")
     monkeypatch.setattr(db, "get_supabase", lambda: _Client())
-    monkeypatch.setattr(db, "invalidate_dataset_cache", lambda: None)
+    monkeypatch.setattr(db, "invalidate_dataset_cache", lambda uid: None)
 
     assert db.save_dataset(_raw(), "云端数据") is True
     assert captured["p_csv"].startswith(dataset.HEADER_PREFIX)

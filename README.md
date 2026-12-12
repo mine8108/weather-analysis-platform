@@ -1,6 +1,6 @@
 # 气象数据交互分析平台 · Weather Data Analysis Platform
 
-一个基于 **Python + Streamlit** 的可交互式气象数据分析与预警软件。用户可以导入气温、气压、湿度、风、云、能见度、天气现象等观测数据，平台自动完成**数据可视化**、**国家预警标准匹配**、**多要素耦合分析**，并生成**公众出行 / 农业生产建议**与可导出的分析报告。
+气象工作台支持 Streamlit Community Cloud 和独立部署，两个入口共用同一套界面和接口。用户可以导入气温、气压、湿度、风、云、能见度、天气现象等观测数据，平台自动完成**数据可视化**、**国家预警标准匹配**、**多要素耦合分析**，并生成**公众出行 / 农业生产建议**与可导出的分析报告。
 
 > 全部依赖均为开源库，外部数据接口（Open-Meteo 气象 / 空气质量 / GFS 预报）**无需任何 API Key**。进入主程序需先登录，因此还需配置 Supabase 密钥（见下方「登录与多用户私有数据」）。
 
@@ -22,9 +22,15 @@
 
 ---
 
+## 独立工作台
+
+浏览器端使用原生 ES 模块，服务端为 Starlette + Uvicorn，复用 Python 气象计算、Supabase 账户与配额。两端以同源 HTTP API 通信。使用 Python 3.12 安装 `requirements-web.txt`，在项目根目录执行 `python -m uvicorn api.main:app --host 127.0.0.1 --port 8765 --workers 1 --no-proxy-headers`。无云端配置时可先在本机设置环境变量 `WEATHER_LOCAL_PREVIEW=1`，打开 http://127.0.0.1:8765/ 选择离线入口。
+
+部署、代理、持久化与回退步骤见[独立工作台部署与回退](docs/独立工作台部署与回退.md)。执行 `python tools/package_web.py` 可生成仅含独立站运行文件的发布包。下文 Streamlit 部署步骤使用同一套新版工作台。
+
 ## 🛠 技术栈
 
-- **Web 框架**：[Streamlit](https://streamlit.io/) 1.66.1
+- **云端托管框架**：[Streamlit](https://streamlit.io/) 1.66.1
 - **数据处理**：pandas 3.0 / numpy 2.5
 - **可视化**：Plotly 6.8（交互式，支持导出 HTML）
 - **报告生成**：python-docx 1.2（Word）
@@ -38,7 +44,13 @@
 
 ```
 weather_app/
-├── app.py                      # Streamlit 主入口（6 个 Tab）
+├── api/                        # 独立 Python 服务和会话管理
+├── web/                        # 独立浏览器界面
+├── requirements-web.txt        # 独立服务端依赖
+├── app.py                      # Streamlit Cloud 入口，挂载同源工作台
+├── streamlit_page.py           # 承载工作台的全屏页面
+├── streamlit_bridge.py         # 处理挂载路径、HTTPS 和来源限制
+├── legacy_app.py               # 保留的旧版 Streamlit 入口
 ├── auth.py                     # Supabase 邮箱密码登录 / 邀请码注册
 ├── db.py                       # 用户数据集云端持久化（按 user_id 隔离）
 ├── utils.py                    # DataFrame 指纹、API 重试、预加载缓存
@@ -146,7 +158,7 @@ pip install -r requirements.txt -c constraints.txt
 streamlit run app.py
 ```
 
-启动后终端会显示本地地址（默认 `http://localhost:8501`），浏览器打开即可使用。
+启动后终端会显示本地地址（默认 `http://localhost:8501`），浏览器打开即可使用。运行旧版时改用 `streamlit run legacy_app.py`。
 
 > ⚠️ 注意：`pip install` 与 `streamlit run` 是**终端命令**，请在系统命令行 / Anaconda Prompt 中执行，不要写进 `.py` 文件用 IDE 运行。
 
@@ -172,10 +184,10 @@ python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（当前共 **657** 项；`tests/test_weather_wall.py` 依赖 pytest，且其中的 AppTest 用例单跑需要登录态）：
+其余用例用 pytest 运行全部（当前共 **679** 项；`tests/test_weather_wall.py` 依赖 pytest，且其中的 AppTest 用例单跑需要登录态）：
 
 ```bash
-pip install -r requirements-dev.txt -c constraints.txt
+pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
 pytest tests -q
 ```
 
@@ -206,14 +218,7 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 
 > 它通过 CDS 公开的 process 描述接口核对两件事：本地展示的变量名是否都真实存在（防上游改名）、标注为「不支持」的变量是否确实不在枚举中（防误导用户）。需要 CDS 账号与 API Key 才能下载数据，但这项核对**不需要任何凭据**。退出码 0 一致、1 不一致、2 联网失败（2 不等于通过）。
 
-**发布后请肉眼核对一次线上版本号。** `git push` 成功、远端 `main` 已更新，**不等于**
-Streamlit Cloud 已经重建容器：v2.3.0 发布时就遇到过推送十余分钟后线上仍返回旧版本号、
-容器启动时间停在推送之前的情况，而这一状态是静默的，不主动核对就会误以为线上已是新版。
-（当前版本：**2.4.0**。）
-
-做法很简单——侧边栏页脚始终显示 `© 气象数据交互分析平台 <版本号>`，与 `config.py` 的
-`APP_VERSION` 对一眼即可。若不一致，去 Streamlit Cloud 面板对该应用执行 **Reboot app**
-（会重新 clone 分支并重建容器）。
+**发布后核对实际页面。** 以前曾发生 GitHub 已更新、线上仍显示 v2.3.0 旧页面的情况。请在原域名检查「气象分析工作台」登录页和邀请码注册切换，确认生产没有离线入口。登录后确认天气卡、导入和图表。若仍显示旧页面，在 Streamlit Cloud 对该应用执行 **Reboot app**，等待启动后刷新。
 
 ---
 
@@ -243,7 +248,9 @@ Streamlit Cloud 已经重建容器：v2.3.0 发布时就遇到过推送十余分
 
 本仓库已按 Streamlit Cloud 规范准备好（`app.py` 在根目录、`requirements.txt`、`runtime.txt`、`.streamlit/config.toml` 齐全）。
 
-**代码更新后的发布步骤**：为避免多用户同时热重载时的模块导入竞争，生产配置关闭了文件监听。推送代码并确认 CI 通过后，在 Streamlit Cloud 的应用管理菜单选择 **Reboot app**，等待应用重新启动，再用真实页面核对版本与关键功能。重启会短暂中断访问并结束当前会话；仅推送代码不能确认新版本已生效。本地需要热重载时，可在启动前设置 `STREAMLIT_SERVER_FILE_WATCHER_TYPE=auto`。
+`app.py` 使用 `st.App` 同端口挂载 `/workbench/`，不需要额外服务器。云端保留现有 Secrets，关闭 `WEATHER_LOCAL_PREVIEW`。若使用其他域名，请在 Secrets 顶层将 `WEATHER_ORIGIN` 设为该站精确的 HTTPS 来源，不含路径。首次切换会结束旧版内存会话，请先导出未保存的数据。旧站的完整回退点为 `rollback/streamlit-20261212`，可通过还原发布提交再重启恢复。
+
+**代码更新后的发布步骤**：为避免多用户同时热重载时的模块导入竞争，生产配置关闭了文件监听。推送代码并确认 CI 通过后，在 Streamlit Cloud 的应用管理菜单选择 **Reboot app**，等待应用重新启动，再用真实页面核对登录与关键功能。重启会短暂中断访问并结束当前会话；仅推送代码不能确认新版本已生效。本地需要热重载时，可在启动前设置 `STREAMLIT_SERVER_FILE_WATCHER_TYPE=auto`。
 
 1. 将本仓库推送到你的 GitHub 账号（见下方「推送代码」）。
 2. 打开 [share.streamlit.io](https://share.streamlit.io)，使用 GitHub 登录。
@@ -283,24 +290,10 @@ Streamlit Cloud 已经重建容器：v2.3.0 发布时就遇到过推送十余分
 - 复制 `service_role` 密钥（Settings → API，标记为 secret，**切勿在前端暴露**），用于服务端管理操作。
 
 ### 2. 建表与行级安全
-- Supabase → SQL Editor → 新建查询 → 粘贴 `sql/schema.sql` 并执行。
-- 该脚本创建 `datasets` / `profiles` / `invite_codes` / `gfs_cache` /
-  `vision_usage` / `vision_calls` 等业务表、`schema_version` 版本表与配套 RLS、函数，保证用户只能读写自己的数据。
-- **升级到 2.3.7 及以后必须重跑一次该脚本**：新增了读图配额所需的
-  `vision_usage` 表与三个配额函数（`get_vision_quota` / `begin_vision_call` /
-  `record_vision_usage`），以及 `profiles` 上的三个配额列。脚本可重复执行，
-  重跑不会丢数据；未重跑时管理员面板会直接提示「数据库表未创建」并给出该指引。
-- **本次（2026-10-18）升级同样必须重跑**：`gfs_cache` 新增 `updated_at` 与写入
-  RPC `put_gfs_cache`，客户端直写权限已收回，RPC 仅授予 `service_role`；新增
-  `security_selfcheck()` 自检函数、`schema_version` 版本表、邀请码
-  `expires_at` / `revoked_at` 列，以及 `profiles` 历史用户补行。未重跑时缓存会
-  静默回退到实时请求，管理员面板会提示「无法执行数据库安全自检」。
-- **2026-10-22 的历史配额迁移**：`profiles` 的读图配额默认值改为
-  10 次 / 80,000 token，第 9 节的一次性迁移只修改仍为旧默认值（5 次 / 100,000）
-  的用户。后续重跑不会再次迁移这些默认值，保留管理员设置；当前脚本末尾的
-  `schema_version` 为 `2026-10-23`。图片体积与张数限制随应用部署生效。
 
-**2026-10-23 审查修复的部署顺序**：先暂停读图请求并等待在途调用结束，在 Supabase 执行最新版 `sql/schema.sql`，再部署配套应用代码。数据库版本应为 `2026-10-23`。新增 `vision_calls` 调用账本、`vision_usage.reserved_tokens` 和仅服务端可执行的 `settle_vision_call`；旧 `record_vision_usage` 的执行权已撤销，旧应用与新 SQL 不兼容。脚本重跑保留用户自定义额度。
+- 新项目在 Supabase SQL Editor 执行 `sql/schema.sql`。已有项目先核查版本、授权差异和备份，待在途读图结算后在隔离库验证升级。数据库已为 `2026-12-12` 且权限自检通过时，无需因更换网站而重放 SQL。
+- 当前版本检查 9 张表、4 条策略、17 个函数及审计序列。普通客户端只可读取本人的数据集、档案和读图计数，并可删除本人数据集。写入通过配额函数。缓存与邀请码由服务端处理。
+- 旧版 `record_vision_usage` 已停止授权。自 2026-10-23 的账本版本起，应用须配套使用 `begin_vision_call` 和 `settle_vision_call`。回退站点时请保留新库权限和账本。
 
 读图现在先原子预留每日剩余预算，再发起模型请求，同一用户通常同时只允许一笔在途调用。可信用量到达后幂等结算并释放余量；超时或缺少可靠用量时按全额预留预算计入配额。配额服务不可用、结算服务未配置、供应商拒绝输出预算参数时停止调用。`SUPABASE_SERVICE_ROLE_KEY` 还用于可信结算，必须仅存在于服务端。进程中断后未结算的预留不会自动返还，当日新调用受限，次日使用新账期；不要未经核账直接清零。
 

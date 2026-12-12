@@ -95,8 +95,8 @@ def test_schema_vision_usage_is_read_only_for_clients():
     """计数只能经函数改动，表的直插/直改权限对客户端全部撤销。"""
     section = _quota_section()
     assert "alter table public.vision_usage enable row level security" in section
-    assert "revoke insert, update, delete on public.vision_usage" in section
-    assert "auth.uid() = user_id" in section
+    assert "grant select on public.profiles, public.vision_usage to authenticated;" in section
+    assert "using ((select auth.uid()) = user_id)" in section
 
 
 def test_schema_daily_counter_is_occupied_before_the_call():

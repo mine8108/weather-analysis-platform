@@ -10,8 +10,6 @@ catalogue 是选择器与脚本生成的唯一真相源。所有变量标识符�
 
 from datetime import datetime
 
-import streamlit as st
-from modules.ui.downloads import download_button
 
 # 需要换算的量：key → 人类可读说明（同时用于生成的脚本与 UI 提示）
 SCALES = {
@@ -482,11 +480,13 @@ def _payload_preview(payload):
 
 def _reset_preset_marker():
     """预设切换时清掉「已应用」标记，避免与手动改动互相覆盖。"""
+    import streamlit as st
     st.session_state["_era5_preset_applied"] = None
 
 
 def _apply_preset():
     """预设下拉的 on_change 回调：在本次 rerun 之前写入产品与各分组变量。"""
+    import streamlit as st
     name = st.session_state.get("era5_preset_pick")
     spec = PRESETS.get(name)
     if not spec:
@@ -506,12 +506,15 @@ def _apply_preset():
 
 def _switch_product(target):
     """「切换到支持该变量的产品」按钮的回调。"""
+    import streamlit as st
     st.session_state["era5_product"] = target
     st.session_state["_era5_preset_applied"] = None
 
 
 def render_era5_guide():
     """ERA5 CDS 数据获取引导（变量 catalogue + 参数配置 + 脚本包下载）。"""
+    import streamlit as st
+    from modules.ui.downloads import download_button
     try:
         from modules.era5_script_pack import build_era5_zip
     except ImportError:  # 部署缺文件时降级，不影响页面其他功能区
