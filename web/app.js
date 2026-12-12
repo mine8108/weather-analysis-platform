@@ -1,4 +1,4 @@
-import {api, state, esc, refresh, go, toast} from './common.js';
+import {api, state, esc, refresh, go, toast, embedded} from './common.js';
 
 const root=document.querySelector('#app');
 let openThresholds=false;
@@ -47,6 +47,7 @@ function login(register=false){
     ${register?'<label>邀请码<input name="code" required maxlength="128" placeholder="向管理员索取"></label>':''}
     <button class="${state.configured?'primary':''}" type="submit" ${state.configured?'':'disabled'}>${register?'注册并登录':'进入工作台'}</button></form>
     ${state.configured?'':'<p class="muted">本机还未配置 Supabase，暂时无法使用云端账号。</p>'}
+    ${embedded?'<small class="muted">刷新或关闭此页会退出登录，请及时保存数据。</small>':''}
     ${state.previewEnabled?`<button id="offline" class="${state.configured?'':'primary'}">打开本地离线工作台</button>`:''}
     <a href="#admin" class="subtle">系统管理</a></div></main>`;
   on('#login',()=>login());on('#register',()=>login(true));

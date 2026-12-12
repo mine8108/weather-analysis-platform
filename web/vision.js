@@ -1,4 +1,4 @@
-import {api, download, esc, toast, go, state, refresh, table} from './common.js';
+import {api, download, esc, toast, go, state, refresh, table, imageBlob} from './common.js';
 
 // Keep unsubmitted text in this tab only. No report or input is written to browser storage.
 const drafts = Object.create(null);
@@ -23,7 +23,7 @@ function useRemaining(errors, count) {
 const number = n => Number(n || 0).toLocaleString('zh-CN');
 const pictures = (files, scope) => files.map((f, i) =>
   `<figure data-index="${i}" ${i ? 'hidden' : ''}>
-    <img src="api/vision/image/${scope}/${esc(f.sha256)}/${i}" alt="${esc(f.name)}" loading="lazy">
+    <img data-image="/api/vision/image/${scope}/${esc(f.sha256)}/${i}" alt="${esc(f.name)}">
     <figcaption>图 ${i + 1} · ${esc(f.name)} · ${f.width} × ${f.height} px</figcaption>
   </figure>`).join('');
 const choices = files => files.map((f, i) =>
@@ -31,6 +31,18 @@ const choices = files => files.map((f, i) =>
 function showImage(container, index) {
   container.querySelectorAll('figure').forEach((el, i) => { el.hidden = i !== index; });
   container.querySelector('select').value = String(index);
+  const img=container.querySelector('figure:not([hidden]) img[data-image]');
+  if(!img)return;
+  const path=img.dataset.image;
+  delete img.dataset.image;
+  imageBlob(path).then(blob=>{
+    if(!img.isConnected)return;
+    const url=URL.createObjectURL(blob);
+    img.onload=img.onerror=()=>URL.revokeObjectURL(url);
+    img.src=url;
+  }).catch(error=>{
+    if(img.isConnected){img.dataset.image=path;toast(error.message,'error');}
+  });
 }
 
 function renderReport(panel, data) {
@@ -76,6 +88,7 @@ function renderReport(panel, data) {
     <details class="panel"><summary>模型原始输出</summary><pre>${esc(model.raw_response)}</pre></details>`;
   const proof = panel.querySelector('.v-proof');
   const select = proof.querySelector('select');
+  if (select) showImage(proof, 0);
   if (select) select.onchange = () => {
     showImage(proof, Number(select.value));
     proof.querySelector('.v-current-proof').textContent = '';
@@ -164,7 +177,10 @@ export async function renderVision(root) {
     clear.hidden = !files.length;
     drop.classList.toggle('v-compact', !!files.length);
     gallery.innerHTML = files.length ? `<select aria-label="预览待解读图片">${choices(files)}</select>${pictures(files, 'draft')}` : '';
-    if (files.length) gallery.querySelector('select').onchange = e => showImage(gallery, Number(e.target.value));
+    if (files.length) {
+      showImage(gallery,0);
+      gallery.querySelector('select').onchange = e => showImage(gallery, Number(e.target.value));
+    }
     $('.v-files').innerHTML = files.length ? `<details><summary>已就绪 ${files.length} 张 · 估算 ${number(data.estimate)} 图像 token</summary>
       ${table(files.map(f => ({文件名:f.name, '原始 KiB': f.orig_kb, '提交 KiB': f.new_kb, 尺寸:`${f.width} × ${f.height}`})))}</details>` : '';
     $('.v-quota').innerHTML = q ? `<div class="row v-bar"><b>今日用量</b><span>${number(q.calls_used)} / ${number(q.calls_limit)} 次</span></div>

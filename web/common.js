@@ -1,4 +1,18 @@
-// All credentials stay on the server. State only contains the public session summary.
+// Supabase credentials stay on the server. State contains only the public summary.
+// Community Cloud filters incoming cookies. Keep its opaque handle in this tab
+// only, outside URLs, DOM, local storage and the application's shared state.
+export const embedded = location.pathname.endsWith('/workbench/');
+let tabSession = '';
+if (window.top !== window && window.top.location.origin !== location.origin) {
+  throw Error('请从工作台原网址访问。');
+}
+window.addEventListener('pagehide',event=>{
+  if(!tabSession || event.persisted)return;
+  const body=JSON.stringify({method:'POST',path:'/api/logout',session:tabSession,body:{}});
+  tabSession='';
+  fetch('rpc',{method:'POST',body,headers:{'Content-Type':'application/json'},
+    keepalive:true,redirect:'error'}).catch(()=>{});
+});
 export const state = {user:null, dateRange:null, dataset:null, history:[]};
 export const esc = x => String(x ?? '').replace(/[&<>"']/g, ch =>
   ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[ch]);
@@ -8,6 +22,24 @@ export function toast(message, type='info') {
   box.textContent=message; box.dataset.type=type; box.hidden=false;
   clearTimeout(timer); timer=setTimeout(()=>{box.hidden=true;},type==='error'?6500:3400);
 }
+async function cloudRequest(path, body, post, form) {
+  const message={path,method:post?'POST':'GET',session:tabSession};
+  const options={method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error'};
+  if (form) {
+    const fields=new FormData();
+    fields.set('_message',JSON.stringify(message));
+    for (const [name,value] of body) if(name!=='_message')fields.append(name,value);
+    options.body=fields;
+  } else {
+    options.headers={'Content-Type':'application/json'};
+    options.body=JSON.stringify({...message,body});
+  }
+  const response=await fetch('rpc',options);
+  if(!response.ok || !response.headers.get('content-type')?.startsWith('application/json'))return response;
+  const packet=await response.json();
+  if ('session' in packet && tabSession===message.session)tabSession=packet.session;
+  return {status:packet.status,ok:packet.status===200,json:async()=>packet.data};
+}
 async function request(path, body) {
   if(!path.startsWith('/api/')) throw Error('无效接口');
   const post=body!==undefined, form=body instanceof FormData;
@@ -15,7 +47,7 @@ async function request(path, body) {
   if (post && !form) headers['Content-Type']='application/json';
   let response;
   try {
-    response=await fetch('.'+path,{method:post?'POST':'GET', headers, credentials:'same-origin',
+    response=embedded ? await cloudRequest(path,body,post,form) : await fetch('.'+path,{method:post?'POST':'GET', headers, credentials:'same-origin',
       cache:'no-store', body:post ? (form?body:JSON.stringify(body)) : undefined});
   } catch { throw Error('无法连接气象服务，请检查网络。'); }
   if (!response.ok) {
@@ -26,6 +58,7 @@ async function request(path, body) {
   return response;
 }
 export const api=async(path,body)=>(await request(path,body)).json();
+export const imageBlob=async path=>(await request(path)).blob();
 export async function download(path, body, fallback='气象数据.csv'){
   const r=await request(path,body), a=document.createElement('a');
   const name=r.headers.get('content-disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];

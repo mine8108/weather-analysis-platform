@@ -184,7 +184,7 @@ python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（当前共 **679** 项；`tests/test_weather_wall.py` 依赖 pytest，且其中的 AppTest 用例单跑需要登录态）：
+其余用例用 pytest 运行全部（当前共 **680** 项；`tests/test_weather_wall.py` 依赖 pytest，且其中的 AppTest 用例单跑需要登录态）：
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
@@ -248,7 +248,7 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 
 本仓库已按 Streamlit Cloud 规范准备好（`app.py` 在根目录、`requirements.txt`、`runtime.txt`、`.streamlit/config.toml` 齐全）。
 
-`app.py` 使用 `st.App` 同端口挂载 `/workbench/`，不需要额外服务器。云端保留现有 Secrets，关闭 `WEATHER_LOCAL_PREVIEW`。若使用其他域名，请在 Secrets 顶层将 `WEATHER_ORIGIN` 设为该站精确的 HTTPS 来源，不含路径。首次切换会结束旧版内存会话，请先导出未保存的数据。旧站的完整回退点为 `rollback/streamlit-20261212`，可通过还原发布提交再重启恢复。
+`app.py` 使用 `st.App` 同端口挂载 `/workbench/`，不需要额外服务器。云端保留现有 Secrets，关闭 `WEATHER_LOCAL_PREVIEW`。若使用其他域名，请在 Secrets 顶层将 `WEATHER_ORIGIN` 设为该站精确的 HTTPS 来源，不含路径。Community Cloud 过滤应用 Cookie 和部分请求头，工作台用同源 POST 和仅存在于当前标签页内存中的随机会话标识。刷新、关闭页面或重启实例前请先保存或导出数据，重新进入时需要登录。旧站的完整回退点为 `rollback/streamlit-20261212`，可通过还原发布提交再重启恢复。
 
 **代码更新后的发布步骤**：为避免多用户同时热重载时的模块导入竞争，生产配置关闭了文件监听。推送代码并确认 CI 通过后，在 Streamlit Cloud 的应用管理菜单选择 **Reboot app**，等待应用重新启动，再用真实页面核对登录与关键功能。重启会短暂中断访问并结束当前会话；仅推送代码不能确认新版本已生效。本地需要热重载时，可在启动前设置 `STREAMLIT_SERVER_FILE_WATCHER_TYPE=auto`。
 
