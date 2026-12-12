@@ -1,5 +1,5 @@
 import {api, download, esc, toast, go, state, plot, table} from './common.js';
-import weatherCards from '../weather-ui/weather.js';
+import {takeForecast, showForecastScene} from './city-wall.js';
 
 const by = (node, selector) => node.querySelector(selector);
 const dateText = value => value ? String(value).replace('T', ' ').slice(0, 16) : '—';
@@ -9,19 +9,6 @@ const units = (number, unit = '', places = 1) => {
   return (Number(text) === 0 ? (0).toFixed(places) : text) + unit;
 };
 const dark = () => document.documentElement.dataset.theme === 'dark';
-const icons = {search: '⌕', refresh: '↻', add_location_alt: '＋', expand_less: '⌃',
-  expand_more: '⌄', arrow_forward: '→', close: '×', check_circle: '✓', chevron_right: '›',
-  humidity_percentage: '', air: '风速', eco: ''};
-const star = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 2.9 5.9 6.5.9-4.7 4.6 1.1 6.5-5.8-3.1-5.8 3.1 1.1-6.5-4.7-4.6 6.5-.9z"/></svg>';
-// Artwork is selected by location, independently from the weather and local time.
-const landscapes = {
-  beijing: ['北京城楼', 'sunny'], hangzhou: ['西湖与雷峰塔', 'cloudy'], nanchang: ['滕王阁', 'rain']
-};
-const examples = {
-  sunny:['晴',12], 'partly-cloudy':['晴间多云',15], cloudy:['多云',16],
-  overcast:['阴',11], fog:['雾',8], rain:['小雨',14], thunder:['雷雨',22],
-  snow:['中雪',-2], night:['晴夜',7], 'night-rain':['夜雨',9], 'night-snow':['夜雪',-4]
-};
 function symbol(scene) {
   const cloud='<path d="M6 17a4.7 4.7 0 0 1-.3-9.4 6.5 6.5 0 0 1 12.6 1.5A4 4 0 1 1 19 17Z"/>';
   const shapes={
@@ -36,281 +23,10 @@ function symbol(scene) {
   return `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.15">${shapes[scene]||cloud}</svg>`;
 }
 
-let wall, pending;
-const live = w => w && w === wall && w.root.isConnected && state.user?.id === w.owner;
 const note = e => toast(e.message, 'error');
-
-// Recheck on return or navigation. Polling an idle tab would spend upstream
-// quota and keep the user's login alive without any interaction.
-function refreshIfDue() {
-  const w=wall;
-  if (!live(w) || state.offline || document.hidden || !w.info?.visible || !w.info.cities.length ||
-      w.managing || w.busy || by(w.root,'dialog[open]') || Date.now()-w.checkedAt<600000) return;
-  updateWall(w).catch(note);
-}
-document.addEventListener('visibilitychange',refreshIfDue);
-window.addEventListener('hashchange',refreshIfDue);
-
-export async function renderWeather(root) {
-  wall?.dispose?.();
-  const w = wall = {root, owner: state.user?.id, expanded: false, revision: 0};
-  root.classList.add('weather-view');
-  try {
-    const initial = await api('/api/weather');
-    if (!live(w)) return;
-    w.info = initial;
-    w.initialLoad = initial.visible && initial.cities.length > 0 && !state.offline;
-    paintWall(w);
-    if (w.initialLoad) await updateWall(w).catch(err => {
-      if (live(w)) { w.initialLoad = false; paintWall(w); note(err); }
-    });
-  } catch (err) {
-    if (live(w)) root.textContent = err.message;
-  }
-}
-
-async function updateWall(w, force = false) {
-  w.checkedAt=Date.now();
-  const rev = ++w.revision;
-  const data = await api('/api/weather', {update: true, force});
-  if (!live(w) || rev !== w.revision) return;
-  w.initialLoad = false;
-  w.info = data;
-  if (w.managing) return;
-  const dialog=by(w.root, 'dialog[open]');
-  if (!dialog) paintWall(w);
-  else dialog.addEventListener('close',()=>{
-    if(live(w) && w.revision===rev && dialog.isConnected) paintWall(w);
-  },{once:true});
-}
-
-async function saveWall(w, changes) {
-  if (!live(w) || w.busy) return;
-  w.busy = true;
-  const rev = ++w.revision;
-  try {
-    const data = await api('/api/weather/preferences', changes);
-    if (!live(w) || w.revision !== rev) return;
-    w.info = data;
-    paintWall(w);
-    if (data.visible && data.cities.length && !state.offline) {
-      updateWall(w).catch(note);
-    }
-  } finally {
-    w.busy = false;
-  }
-}
-
-export async function setWeatherVisible(visible) {
-  const w = wall;
-  if (!live(w) || !w.info) return;
-  w.managing = false;
-  await saveWall(w, {visible: visible ?? !w.info.visible});
-  return w.info.visible;
-}
-
-export function toggleWall() {
-  if (!live(wall) || !wall.info?.visible) return;
-  wall.expanded=!wall.expanded;
-  paintWall(wall);
-}
-export async function manageCities() {
-  if (!live(wall) || !wall.info) return;
-  if(!wall.info.visible) await setWeatherVisible(true);
-  wall.managing=true;
-  paintWall(wall);
-  by(wall.root,'.wx-manage input')?.focus();
-}
-function paintWall(w) {
-  if (!live(w)) return;
-  const offset=by(w.root,'.wc-strip')?.scrollLeft;
-  w.dispose?.();
-  const {root, info} = w;
-  document.dispatchEvent(new CustomEvent('weather-visibility', {detail: info.visible}));
-  const expand=document.querySelector('#wall-expand');
-  expand?.setAttribute('aria-expanded', String(info.visible && w.expanded));
-  if (expand) {
-    expand.title=w.expanded && info.visible?'收起天气墙':'展开天气墙';
-    expand.setAttribute('aria-label',expand.title);
-  }
-  root.replaceChildren();
-  if (!info.visible) return;
-  root.innerHTML = '<section class="wc-root" aria-label="城市天气"></section><div class="wx-manage"></div>';
-  const suggestions = !!info.suggestions;
-  root.classList.toggle('wx-suggested', suggestions);
-  const cards = info.cards.map(card => {
-    const id=card.landmark?.id;
-    const art=Object.hasOwn(landscapes,id) ? landscapes[id] : null;
-    const city={...card,painting:art?id:null,temperature:card.loaded ? card.temperature+'C' : '—'};
-    if (art) city.landmark={...card.landmark,name:art[0]};
-    const example=state.offline && !card.loaded && (w.example || art?.[1]);
-    if (example) {
-      const [condition, temp] = examples[example];
-      city.condition = condition;
-      city.temperature = units(temp, '°C');
-      city.scene=example.replace(/^night-/,'');
-      city.is_day=!example.startsWith('night');
-      city.sample=true;
-    }
-    return city;
-  });
-  const data = {cards, expanded: w.expanded, theme: dark() ? 'dark' : 'light',
-    session_id: 'web', entry_id: location.hash || 'import', asset_base: 'static/weather',
-    today: info.today, suggested: suggestions, webpLayers:true, illustrated:true, offline:state.offline};
-  w.dispose = weatherCards({parentElement: root, data, icons, setTriggerValue: (_, event) => {
-    if (!live(w)) return;
-    if (event.type === 'confirm') {
-      pending = {city_id: event.city_id, days: event.days, source: location.hash.replace(/^#\/?/, '') || 'import',
-        owner: w.owner, city: cards.find(c => c.id === event.city_id)};
-      w.expanded = false;
-      paintWall(w);
-      if (pending.source === 'forecast' && forecastRoot?.isConnected) {
-        renderForecast(forecastRoot).catch(note);
-      } else go('forecast');
-    } else if (event.type === 'refresh') {
-      updateWall(w, true).catch(note);
-    } else if (event.type === 'toggle') {
-      w.expanded = !w.expanded;
-      paintWall(w);
-    } else if (event.type === 'manage') {
-      w.managing = !w.managing;
-      paintWall(w);
-    }
-  }});
-  for (const [i,card] of [...root.querySelectorAll('.wc-card')].entries()) {
-    if(cards[i].sample){
-      card.title=cards[i].name+' · 离线示例，仅供预览';
-      card.setAttribute('aria-label','示例天气，'+card.getAttribute('aria-label'));
-      by(card,'.wc-city-line').insertAdjacentHTML('beforeend','<span class="wx-example">示例</span>');
-      by(card,'.wc-high-low').hidden=true;
-      by(card,'.wc-detail').hidden=true;
-    }
-    if(cards[i].loaded || cards[i].sample) by(card,'.wc-condition').insertAdjacentHTML('afterbegin',symbol(cards[i].scene));
-    else {
-      card.classList.add('wx-unavailable');
-      by(card,'.wc-high-low').hidden=true;
-      by(card,'.wc-detail').hidden=true;
-    }
-  }
-  if (state.offline && w.expanded) {
-    const label=document.createElement('label');
-    label.className='wx-preview';
-    label.textContent='离线示例';
-    const select=document.createElement('select');
-    select.add(new Option('各城市默认天气',''));
-    for(const [key,[name]] of Object.entries(examples)) select.add(new Option(name,key));
-    select.value=w.example || '';
-    select.onchange=()=>{w.example=select.value;paintWall(w);by(root,'.wx-preview select')?.focus({preventScroll:true});};
-    label.append(select);
-    by(root,'.wc-toolbar').append(label);
-  }
-  if (!w.expanded) {
-    const toolbar = by(root, '.wc-toolbar');
-    toolbar.append(by(root, '.wc-strip-actions'));
-    if (cards.length <= 3) toolbar.classList.add('wx-few');
-    [...root.querySelectorAll('.wc-card')].forEach((card, i) => {
-      const slot = document.createElement('div');
-      slot.className = 'wx-slot';
-      card.replaceWith(slot);
-      slot.append(card);
-      const city = (info.suggestions || info.cities)[i];
-      const text = (suggestions ? '关注' : '取消关注') + city.zh;
-      if (!cards[i].loaded && !cards[i].sample) {
-        const placeholder = w.initialLoad ? '获取中…' : '暂无数据';
-        by(card, '.wc-temperature').textContent = suggestions ? '查看预报 →' : placeholder;
-        by(card, '.wc-condition').textContent = suggestions ? '关注后查看天气' : '城市天气';
-        card.title = city.zh + ' · ' + cards[i].coordinates + ' · ' + placeholder;
-      }
-      slot.insertAdjacentHTML('beforeend', `<div class="wx-tools">
-        <button type="button" title="${esc(text)}" aria-label="${esc(text)}" aria-pressed="${!suggestions}">${star}</button></div>`);
-      const follow = by(slot,'.wx-tools button');
-      follow.onclick = () => saveWall(w, {cities: suggestions ? [city] : info.cities.filter((_, j) => j !== i)}).catch(note);
-    });
-    if (offset) by(root,'.wc-strip').scrollLeft=offset;
-  }
-  if (!state.offline && cards.some(card => card.loaded)) {
-    const line = document.createElement('small');
-    line.className = 'muted';
-    const groups = new Map();
-    for (const card of cards.filter(c => c.loaded)) {
-      const key = card.source || 'Open-Meteo';
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(card.name);
-    }
-    const names = [...groups].map(([source, cities]) =>
-      groups.size === 1 ? source : source + '（' + cities.join('、') + '）');
-    const air = new Set(cards.filter(c => c.aqi !== '—').map(c =>
-      c.aqi_kind === 'observed' ? '城市监测 · Quotsoft' :
-        (c.aqi_source || '') + ' 模式估算（HJ 633—2026）'));
-    line.textContent = '城市天气 · ' + names.join(' / ') +
-      (groups.has('Dynamical · GFS') ? '（天气现象估算）' : '') +
-      (air.size ? '　 AQI · ' + [...air].join(' / ') : '');
-    root.append(line);
-  }
-  if (info.message) {
-    const hint = document.createElement('details');
-    hint.className = 'muted wx-warning';
-    hint.innerHTML = `<summary>部分城市资料未更新</summary><small>${esc(info.message)}</small>`;
-    root.append(hint);
-  }
-  if (w.managing) management(w);
-}
-
-function management(w) {
-  const area = by(w.root, '.wx-manage');
-  const {cities, maximum} = w.info;
-  area.innerHTML = `<section class="panel stack">
-    <div class="row"><strong>管理关注城市 · ${cities.length} / ${maximum}</strong>
-      <button type="button" data-done>完成</button></div>
-    <form class="row"><label>城市名称或坐标<input required name="q" maxlength="100" placeholder="南昌、北京或 28.68, 115.86"></label>
-      <button class="primary">搜索</button><button type="button" data-geo>定位</button></form>
-    <div class="row" role="status" data-results></div>
-    <div class="row">${cities.map((c, i) => `<button type="button" data-remove="${i}" title="移除关注">
-      ${esc(c.zh)} · ${c.lat.toFixed(2)}°, ${c.lon.toFixed(2)}°　×</button>`).join('')}</div></section>`;
-  const results = by(area, '[data-results]');
-  const form = by(area, 'form');
-  let sequence = 0;
-  const lookup = async query => {
-    const id = ++sequence;
-    results.textContent = '正在查找地点…';
-    try {
-      const data = await api('/api/weather/search', {query});
-      if (!area.isConnected || id !== sequence) return;
-      results.replaceChildren();
-      if (!data.cities.length) results.textContent = '未找到城市，请尝试经纬度。';
-      for (const city of data.cities) {
-        const btn = document.createElement('button');
-        btn.textContent = `＋ ${[city.zh, city.region, city.en].filter(Boolean).join(' · ')}　${city.lat.toFixed(2)}°, ${city.lon.toFixed(2)}°`;
-        btn.onclick = () => saveWall(w, {cities: [...cities, city]}).catch(note);
-        results.append(btn);
-      }
-    } catch (err) { if (id === sequence) results.textContent = err.message; }
-  };
-  by(area, '[data-done]').onclick = () => { w.managing = false; paintWall(w); };
-  form.onsubmit = e => { e.preventDefault(); lookup(form.elements.q.value); };
-  by(area, '[data-geo]').onclick = () => {
-    if (!navigator.geolocation) { results.textContent = '当前浏览器不支持定位，请手动输入地点。'; return; }
-    results.textContent = '正在定位…';
-    navigator.geolocation.getCurrentPosition(pos => {
-      if (area.isConnected) lookup(`${pos.coords.latitude.toFixed(5)},${pos.coords.longitude.toFixed(5)}`);
-    }, () => { results.textContent = '定位未成功，请手动输入地点。'; },
-    {enableHighAccuracy: false, timeout: 10000, maximumAge: 600000});
-  };
-  area.querySelectorAll('[data-remove]').forEach(btn => {
-    btn.onclick = () => saveWall(w, {cities: cities.filter((_, i) => i !== Number(btn.dataset.remove))}).catch(note);
-  });
-  form.elements.q.focus({preventScroll: true});
-}
-
-let forecastRoot, queryDraft;
+let queryDraft;
 document.addEventListener('module-reset', event => {
-  if (event.detail === 'forecast') {
-    pending = queryDraft = null;
-    if (live(wall) && wall.info?.visible) {
-      wall.info.cards.forEach(card => { card.active = false; });
-      paintWall(wall);
-    }
-  }
+  if (event.detail === 'forecast') queryDraft = null;
 });
 const metric = (kind, name, value, detail = '') => `<article><small data-metric="${kind}">${esc(name)}</small><strong>${esc(value)}</strong>
   <span>${esc(detail)}</span></article>`;
@@ -523,7 +239,7 @@ function dailyStrip(data) {
   const good = days.filter(d => Number.isFinite(d.low) && Number.isFinite(d.high));
   const lo = Math.min(...good.map(d => d.low)), hi = Math.max(...good.map(d => d.high));
   const pos = t => (100*(t-lo)/Math.max(hi-lo,0.1)).toFixed(1);
-  const day = d => {
+  const day = (d, index) => {
     const week = '日一二三四五六'[new Date(d.date+'T00:00:00Z').getUTCDay()];
     const title = d.date === data.today ? '今天' : '周' + week;
     const wet = /雨|降水/.test(d.condition);
@@ -531,14 +247,14 @@ function dailyStrip(data) {
       d.condition==='晴'?'sunny':d.condition==='晴间多云'?'partly-cloudy':/雾/.test(d.condition)?'fog':'cloudy';
     const coverage = d.rain_hours < 24 ? `降水覆盖 ${d.rain_hours} 小时` : '';
     const bar = good.includes(d) ? `<i style="left:${pos(d.low)}%;right:${100-pos(d.high)}%"></i>` : '';
-    return `<li><strong>${title} <small>${esc(d.date.slice(5).replace('-','/'))}</small></strong>
+    return `<li><button type="button" data-day="${index}" aria-pressed="false" title="查看当天概况"><strong>${title} <small>${esc(d.date.slice(5).replace('-','/'))}</small></strong>
       <span class="fc-phenom" data-scene="${icon}">${d.condition === '天气待定' ? '' : symbol(icon)}${esc(d.condition)}</span>
       <span class="fc-minmax"><span>${units(d.low,'°',0)}</span><b>${units(d.high,'°',0)}</b></span>
       <span class="fc-rangebar" aria-hidden="true">${bar}</span>
       <span class="fc-rain">${d.rain_hours < 24 ? '小计' : '降水'} ${units(d.rain,' mm')}</span>
       <span>最大风 ${units(d.wind,' m/s')}</span>
       ${coverage || d.samples < 24 ? `<small class="fc-partial">${[d.samples<24 ? '气温 '+d.samples+' 个时次' : '',coverage].filter(Boolean).join('<br>')}</small>` : ''}
-      </li>`;
+      </button></li>`;
   };
   return `<section class="panel fc-days"><div class="row fc-heading"><h2>逐日预报</h2>
     <small class="muted">${data.context.days>days.length ? '前 7 天 · ' : ''}最低 / 最高气温（°C） · 北京时间</small></div>
@@ -635,13 +351,11 @@ function bindPlots(root, data) {
 let viewId = 0;
 export async function renderForecast(root) {
   const id = ++viewId;
-  forecastRoot = root;
   root.classList.add('forecast-view', 'stack');
-  const intent = pending?.owner === state.user?.id ? pending : null;
-  pending = null;
+  const intent = takeForecast();
   if (intent?.city) {
     queryDraft = {owner: intent.owner, fields: {lat: intent.city.lat, lon: intent.city.lon,
-      days: intent.days, provider: 'auto'}};
+      days: intent.params.days, provider: 'auto'}};
   }
   const alive = () => id === viewId && root.isConnected;
   function clearAirOnly() {
@@ -703,16 +417,19 @@ export async function renderForecast(root) {
     const c = data.context;
     if (window.Plotly) root.querySelectorAll('.js-plotly-plot').forEach(el => window.Plotly.purge(el));
     root.innerHTML = `<header class="row fc-heading"><div>
-      <h1>${c ? esc(c.city.name) + ' · ' : ''}数值预报</h1>
-      <p class="muted">${c ? `${c.city.lat.toFixed(3)}°, ${c.city.lon.toFixed(3)}° · ${esc(c.source)} · ${dateText(c.coverage_start)} 至 ${dateText(c.coverage_end)}` : '逐时预报、空气质量与气象要素分析'} · 北京时间</p>
+      <h1>数值预报</h1>
+      <p class="muted">${c ? `${esc([c.city.region !== '自定义' && c.city.region, c.city.name].filter(Boolean).join(' · '))} · ${c.city.lat.toFixed(4)}°, ${c.city.lon.toFixed(4)}° · ${esc(c.source)} · ${esc(dateText(c.coverage_start))} 至 ${esc(dateText(c.coverage_end))}` : '逐时预报、空气质量与气象要素分析'} · 北京时间</p>
       </div><div class="row">
-      ${c && c.source_route !== 'forecast' ? '<button data-back>返回来源模块</button>' : ''}
+      ${c && !['wall','forecast'].includes(c.source_route) ? '<button data-back>返回来源模块</button>' : ''}
+      <button data-wall>${c?.source_route==='wall' || intent?'返回天气墙':'在天气墙选城市'}</button>
       ${data.previous ? '<button data-previous>上一份结果</button>' : ''}
       </div></header>
+      ${c ? '<section data-hero aria-label="城市天气概况" aria-live="polite"></section>' : ''}
       <section class="panel">${parameters(c)}
        <div role="status" data-fc-status></div>
        <div data-fc-notices>${c ? freshness(data) : ''}</div></section>
        ${c ? forecasts(data) : ''}${verificationForm(data)}`;
+    by(root,'[data-wall]').onclick = () => go('wall');
     bindVerification(root, c?.request_id);
     startCountdown(root, c);
     if (state.offline) by(root, '[data-fc-status]').textContent = '在线预报需要登录，当前可使用下方的本地预报验证。';
@@ -732,20 +449,18 @@ export async function renderForecast(root) {
       e.preventDefault();
       if (root.hasAttribute('aria-busy')) return;
       const {lat, lon, days, provider} = form.elements;
-      load({lat: +lat.value, lon: +lon.value, days: +days.value, provider: provider.value});
+      const params={lat: +lat.value, lon: +lon.value, days: +days.value, provider: provider.value};
+      if (c?.source_route === 'wall' && c.city.lat === params.lat && c.city.lon === params.lon) params.source='wall';
+      load(params);
     };
     if (by(root, '[data-back]')) by(root, '[data-back]').onclick = () => go(c.source_route);
     if (data.previous) by(root,'[data-previous]').onclick = () => load({request_id:c.request_id}, '/api/forecast/previous');
     if (c) {
+      showForecastScene(root, data, data.current ? -1 : 0);
       bindPlots(root, data);
-      if (live(wall) && wall.info?.visible && !wall.managing && !by(wall.root,'dialog[open]')) {
-        wall.info.cards.forEach(card => { card.active = card.id === c.city_id; });
-        paintWall(wall);
-      }
     }
   }
-  root.innerHTML = '<div role="status" data-fc-status>正在读取预报…</div>';
-  await load(intent && !state.offline ? {
-    city_id: intent.city_id, days: intent.days, source: intent.source
-  } : undefined);
+  root.innerHTML = `<div class="row fc-heading"><div role="status" data-fc-status>正在读取预报…</div>
+    <a href="#wall">返回天气墙</a></div>`;
+  await load(intent && !state.offline ? intent.params : undefined);
 }

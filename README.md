@@ -16,6 +16,7 @@
 | **AI 读图解析** | 上传气象图（天气图 / 卫星云图 / 雷达回波 / 模式形势图），由多模态模型输出**六段式结构化解读**（图面要素 → 分布特征 → 关键数值 → 趋势演变 → 风险结论）；图片四重上限（5 张 / 原始 1.5MB / 提交 1.5MB / 合计 7.5MB）；**用量记账与配额**（服务端每用户每日配额，次数与 token 双维度，刷新页面不可绕过；默认每日 10 次 / 8 万 token，Qwen默认、Terra xhigh与Sol high可选，单次生成上限32768且受本次预留预算约束，管理员可在面板按用户调配额；失败同样计费故按尝试计数，并显示本会话累计真实消耗）；**不依赖已导入数据**；可导出 Word（含原图）与 Markdown。调用失败不做文本降级 |
 | **报文解码** | 粘贴 METAR / SYNOP 标准报文，自动解析为结构化数据 |
 | **报告导出** | 处理后数据与 GFS 预报数据导出 CSV；一键生成 Word 分析报告（专业版为表格化排版、通俗版为叙述式），报告内不含图片 |
+| **城市天气** | 个人天气墙最多 6 城。内置 300 个地点，另可在线搜索或直接查询坐标。41 城使用专属整景，普通城市只展示天气。候选地点不取天气，临时查预报不会改关注名单。[图景与地点目录](assets/landmarks/README.md) |
 | **数值预报 (GFS)** | 仅使用 NOAA GFS，最长 16 天。可在 Open-Meteo 和 Dynamical 之间自动切换或手动选择。提供逐日预报、气温与降水趋势、未来 72 小时气温与降温幅度、风玫瑰图和预报验证。空气质量单独获取。天气墙可另用 7Timer!，卡片标明来源。 |
 | **明暗主题** | 浅色 / 暗色一键切换（登录用户偏好云端同步，未登录时本地保存）；全站配色由 `design_tokens` 单一真相源驱动，图表随主题重绘，明暗切换不重载数据 |
 | **用户手册** | 侧边栏「📖 用户使用手册」入口，**14 章**详细说明，不占用 Tab 编号；正文唯一真相源为 `docs/用户使用手册.md`，应用内阅读并可现场导出独立 HTML |
@@ -185,7 +186,7 @@ python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（当前共 **695** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
+其余用例用 pytest 运行全部（`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt

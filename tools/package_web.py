@@ -18,14 +18,14 @@ MODULES = """
     city_catalog city_landmarks codec data_quality dataset design_tokens era5_guide
     era5_script_pack era5_variables forecast_context gfs_cache manual observation_io observations
     reporter supabase_backend verify vision_service vision_transport visualizer
-    warn_rules weather_view_model
+    warn_rules weather_view_model weather_scenes
     nwp/__init__ nwp/calc nwp/contract nwp/figures nwp/presentation nwp/time_window
     report/__init__ report/base report/plain report/preview report/professional
 """.split()
 API = "__init__ accounts core forecast forecast_air main observations vision weather_sources".split()
 WEB = """
     index.html style.css app.js common.js workspace.js
-    observations.js observations.css forecast.js forecast.css vision.js vision.css
+    observations.js observations.css forecast.js forecast.css city-wall.js city-wall.css vision.js vision.css
     era5-guide.html era5-guide.css era5-guide.pdf era5-example.csv
     fonts/noto-sans-sc-ui.woff2 fonts/OFL.txt
 """.split()
@@ -49,7 +49,20 @@ def manifest() -> dict[str, Path]:
     assets = {item["asset"] for item in entries}
     if not assets or not all(re.fullmatch(r"[a-z-]+\.webp", name) for name in assets):
         raise ValueError("Invalid landmark catalog")
+    scenes = "assets/landmarks/scenes.json"
+    versions = json.loads(source(scenes).read_text(encoding="utf-8"))
+    artwork = []
+    for key, entry in versions.items():
+        for size in ("cards", "scenes"):
+            digest = entry[size]
+            if not re.fullmatch(r"[a-z-]+", key) or not re.fullmatch(r"[0-9a-f]{12}", digest):
+                raise ValueError("Invalid scene metadata")
+            path = f"static/weather/art/{size}/{key}.{digest}.webp"
+            if not hashlib.sha256(source(path).read_bytes()).hexdigest().startswith(digest):
+                raise ValueError(f"Scene content changed without updating its version: {key}")
+            artwork.append(path)
     paths = [
+        scenes, "assets/landmarks/places.json", *artwork,
         "LICENSE", "runtime.txt", "constraints.txt", "config.py", "utils.py", catalog,
         "docs/用户使用手册.md", "docs/独立工作台部署与回退.md", "templates/data_template.csv",
         "modules/ui/weather_frontend/weather.js", "modules/ui/weather_frontend/weather.css",

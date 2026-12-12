@@ -9,7 +9,7 @@ numpy==2.5.1
 plotly==6.8.0
 openpyxl==3.1.5
 python-docx==1.2.0
-# GFS、天气墙和空气质量各渠道通过 requests 访问，不需要额外的供应商 SDK。
+# 六城天气墙在同一进程合并公共天气请求，GFS 和空气质量渠道仍共用 requests。
 requests==2.34.2
 certifi==2026.10.19
 supabase==2.33.0

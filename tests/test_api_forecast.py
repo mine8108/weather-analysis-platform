@@ -43,9 +43,11 @@ def _weather(session, url, params):
 
 def test_wall_and_quota(client, monkeypatch):
     cards = client.get("/api/weather").json()
-    assert not cards["cities"] and len(cards["suggestions"]) == 3
+    assert not cards["cities"] and not cards["cards"]
+    assert [c["zh"] for c in cards["suggestions"]] == ["南昌", "上海", "重庆", "北京", "九江", "赣州"]
     assert client.post("/api/weather/search", json={"query": "39.2, 114.5"}).json()["cities"][0]["lat"] == 39.2
-    assert not any(c["loaded"] for c in cards["cards"])
+    assert client.post("/api/weather", json={"update": True}).json()["cards"] == []
+    assert client.post("/api/weather/preferences", json={"cities": cards["suggestions"] + [cards["suggestions"][0]]}).status_code == 400
     city = client.post("/api/weather/search", json={"query": "南昌"}).json()["cities"][0]
     assert client.post("/api/weather/preferences", json={"cities": [city, city]}).status_code == 400
     assert client.post("/api/weather/preferences", json={"cities": [city]}).json()["cities"] == [city]
@@ -305,3 +307,88 @@ def test_daily_native_rain_boundaries_and_cooling():
     assert winter.layout.yaxis.range[1] < 10 and [s.y0 for s in winter.layout.shapes] == [0]
     summer = _high_temp_72h_panel(data.assign(temperature=[28, 31, 35, 36, 38, 40]), False)
     assert [s.y0 for s in summer.layout.shapes] == [35, 37, 40]
+
+
+def test_directory_preview_does_not_change_favourites(client, monkeypatch):
+    from modules.weather_scenes import scene_for
+
+    places = client.get("/api/weather/directory").json()["cities"]
+    assert len(places) == len({p["id"] for p in places}) == 300
+    assert sum(bool(c["landmark"]) for c in places) == 41
+    city = {c["zh"]: c for c in places}
+    jiujiang, hangzhou = city["九江"], city["杭州"]
+    assert scene_for(jiujiang, 61, 1)["image"]["key"] == "sky-rain"
+    assert scene_for(city["三亚"], 71, 1)["image"]["key"] == "sky-snow"
+    assert scene_for(city["哈尔滨"], 71, 0)["image"]["key"] == "harbin-snow"
+    assert scene_for(city["哈尔滨"], None, 0) is None
+    assert scene_for(hangzhou, 3, 0)["night"] and scene_for(hangzhou, 3, 0)["overcast"]
+    fav = client.get("/api/weather").json()["suggestions"]
+    saved = client.post("/api/weather/preferences", json={"cities": fav}).json()["cities"]
+    assert client.post("/api/weather/preferences", json={"cities": fav + [hangzhou]}).status_code == 400
+    monkeypatch.setattr(forecast, "_fetch", _weather)
+    result = client.post("/api/forecast", json={"city_id": hangzhou["id"], "source": "wall"}).json()
+    assert result["context"]["city"]["name"] == "杭州" and result["context"]["source_route"] == "wall"
+    assert result["context"]["city"]["region"] == "浙江省"
+    assert client.get("/api/weather").json()["cities"] == saved
+
+
+def test_overlapping_batches_share_only_common_coordinates(monkeypatch):
+    from collections import OrderedDict
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.setattr(forecast, "_wall_cache", OrderedDict())
+    monkeypatch.setattr(forecast, "_wall_inflight", {})
+    first, second = Event(), Event()
+    a, b, c = forecast._suggestions()[:3]
+    calls = []
+
+    def query(session, batch, air):
+        calls.append([x["zh"] for x in batch])
+        if session.uid == "one":
+            first.set()
+            assert second.wait(5)
+        else:
+            second.set()
+        return {forecast.city_id(x): {"temp": x["lat"]} for x in batch}, []
+
+    monkeypatch.setattr(forecast, "_refresh_wall", query)
+
+    def read(uid, cities):
+        return forecast._shared_refresh(Session(uid), cities, False, "weather", 600, False,
+                                        forecast.time.monotonic())[0]
+
+    with ThreadPoolExecutor(2) as pool:
+        left = pool.submit(read, "one", [a, b])
+        assert first.wait(5)
+        right = pool.submit(read, "two", [b, c])
+        assert set(left.result()) == {forecast.city_id(a), forecast.city_id(b)}
+        assert set(right.result()) == {forecast.city_id(b), forecast.city_id(c)}
+    assert read("three", [b])[forecast.city_id(b)][1]["temp"] == b["lat"]
+    assert calls == [[a["zh"], b["zh"]], [c["zh"]]]
+    assert not forecast._wall_inflight
+
+
+def test_failed_batch_can_retry_and_city_observations_stay_local(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr(forecast, "_wall_cache", OrderedDict())
+    monkeypatch.setattr(forecast, "_wall_inflight", {})
+    city = forecast._suggestions()[0]
+    key = forecast.city_id(city)
+
+    def fail(*args):
+        raise RuntimeError("fixture")
+
+    def read():
+        return forecast._shared_refresh(Session("one"), [city], True, "air", 1800, False,
+                                        forecast.time.monotonic())[0]
+
+    monkeypatch.setattr(forecast, "_refresh_wall", fail)
+    with pytest.raises(RuntimeError):
+        read()
+    assert not forecast._wall_inflight
+    row = {"kind": "observed", "city": city["zh"], "aqi": 50}
+    monkeypatch.setattr(forecast, "_refresh_wall", lambda *_: ({key: row}, []))
+    assert read()[key][1] == row
+    assert not forecast._wall_inflight and not forecast._wall_cache

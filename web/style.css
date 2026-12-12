@@ -7,21 +7,19 @@
   --ui:"Segoe UI","Weather UI SC","Noto Sans SC","Source Han Sans SC","PingFang SC",DengXian,sans-serif;
   --bg:#dbeaff;--panel:#fbfdff;--text:#192d4a;--muted:#415875;--line:rgba(57,88,126,.17);
   --accent:#095bcf;--soft:#e7f0ff;--danger:#ac2738;--radius:16px;--glass:rgba(249,252,255,.51);
-  --rim:rgba(255,255,255,.71);--selected:#256fe819;--veil:rgba(239,246,255,.30);
-  --sky:url('../static/weather/sky.webp');--card-height:clamp(116px,14.6vh,150px);
+  --rim:rgba(255,255,255,.71);--selected:#256fe819;
   --gutter:clamp(20px,3.65vw,68px);--space:clamp(16px,2.25vh,25px);
   color-scheme:light;font:15px/1.6 var(--ui);color:var(--text);scroll-padding-top:76px;
 }
 :root[data-theme="dark"]{
   --bg:#101d35;--panel:#19263d;--text:#edf4ff;--muted:#bdcce4;--line:#ffffff26;
   --accent:#9bc4ff;--soft:#233b5b;--danger:#fea6ad;--glass:rgba(17,31,53,.76);
-  --rim:#ffffff28;--selected:#74adff30;--veil:#09163096;--sky:url('../static/weather/night.jpg');color-scheme:dark;
+  --rim:#ffffff28;--selected:#74adff30;color-scheme:dark;
 }
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;background:var(--bg);overflow-wrap:anywhere}
 pre,code{font-family:Consolas,"Weather UI SC","Noto Sans SC","PingFang SC",DengXian,monospace}
-body::before{content:"";position:fixed;inset:0;z-index:-1;background:linear-gradient(var(--veil),var(--veil)),var(--sky) center center/cover no-repeat}
 h1,h2,h3,p,figure{margin:0}
 h1,h2,h3{line-height:1.4}
 h1{font-size:27px;font-weight:750;line-height:1.35;letter-spacing:.01em}
@@ -45,7 +43,7 @@ summary{font-weight:600}small,.muted,.subtle,footer{color:var(--muted)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:16px}
 .grid>*,.row>*,.stage,.view,.stack>*{min-width:0}
 .tabs{gap:6px}.tabs button{font-size:.94rem}
-.glass,.panel,dialog,.shell>#primary{
+.glass,.panel,dialog{
   border:1px solid var(--rim);border-radius:22px;background:var(--glass);
   box-shadow:inset 0 1px 1px var(--rim),0 8px 30px #2f518808;
   backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
@@ -57,9 +55,9 @@ dialog{padding:24px;color:var(--text);background:var(--panel);width:min(360px,92
 dialog::backdrop{background:#06162f52;backdrop-filter:blur(4px)}
 .symbol{fill:none;stroke:currentColor;stroke-width:1.65;stroke-linejoin:round;stroke-linecap:round;width:21px;height:21px;flex-shrink:0}
 
-/* Wide screens use the top rail for the six working modules only. */
+/* The same links are moved into the navigation drawer on narrow screens. */
 .shell{max-width:1660px;margin:auto;padding:0 var(--gutter) 34px}
-.bar,.controls,.dataset,.brand,.bar button,.weather-switch,#account summary,.avatar,.account-name,
+.bar,.controls,.dataset,.brand,.bar button,#account summary,.avatar,.account-name,
 nav a,#logout,.drawer-heading,#close-drawer{display:flex;align-items:center}
 .bar{gap:22px;min-height:clamp(64px,7.6vh,78px);padding:8px 2px}
 .brand{gap:11px;font-size:25px;font-weight:750;line-height:1.3;letter-spacing:.4px;white-space:nowrap}
@@ -73,29 +71,18 @@ nav a,#logout,.drawer-heading,#close-drawer{display:flex;align-items:center}
 .controls .symbol{width:20px;height:20px;stroke-width:1.6}
 .controls>button,#menu,#close-drawer{width:39px;height:39px;border-radius:12px}
 .bar button:hover:not(:disabled),#close-drawer:hover,#account summary:hover{background:var(--glass);color:var(--accent)}
-.weather-switch{border-radius:23px;background:var(--glass);border:1px solid var(--rim);margin-right:6px}
-#wall-expand,#wall-toggle{height:35px;gap:8px}
-#wall-toggle{padding:2px 6px 2px 12px;border-radius:22px 0 0 22px}
-#wall-toggle i{width:31px;padding:2px;border-radius:20px;background:var(--muted)}
-#wall-toggle i::before{display:block;content:"";width:14px;height:14px;border-radius:50%;background:white}
-#wall-toggle[aria-checked=true] i{background:#0966e8}
-#wall-toggle[aria-checked=true] i::before{margin-left:auto}
-#wall-expand{padding:2px 9px 2px 4px;border-radius:0 22px 22px 0}
-#wall-expand .symbol,#account summary>.symbol{width:16px;height:16px}
-#wall-expand[aria-expanded=true] .symbol,#account[open] summary>.symbol{transform:rotate(180deg)}
+#account summary>.symbol{width:16px;height:16px}
+#account[open] summary>.symbol{transform:rotate(180deg)}
 #menu{display:none}
-.shell>#primary{
-  position:sticky;top:0;z-index:5;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));
-  padding-inline:7px;border-radius:15px;background:color-mix(in srgb,var(--panel) 75%,transparent);
-}
+.bar>#primary{display:flex;align-self:stretch;gap:clamp(11px,2.55vw,46px);margin-left:1.9vw}
 nav a,#logout{font-size:15px;line-height:1.45;gap:10px;font-weight:500;border-radius:10px;color:var(--text)}
 nav a:hover,#logout:hover:not(:disabled){background:var(--selected);color:var(--accent);text-decoration:none}
 nav a[aria-current]{color:var(--accent);font-weight:650}
 nav .symbol,#logout .symbol{width:19px;height:19px;stroke-width:1.7}
-.shell>#primary a{position:relative;min-height:50px;justify-content:center}
-.shell>#primary a:hover{background:transparent}
-.shell>#primary a[aria-current]::after{
-  content:"";position:absolute;bottom:-1px;width:min(72%,130px);height:3px;border-radius:3px 3px 0 0;background:var(--accent);
+.bar>#primary a{position:relative;min-height:50px;justify-content:center}
+.bar>#primary a:hover{background:transparent}
+.bar>#primary a[aria-current]::after{
+  content:"";position:absolute;bottom:-1px;width:calc(100% + 8px);height:3px;border-radius:3px 3px 0 0;background:var(--accent);
 }
 
 /* Secondary links are accessible from the account menu or the small-screen drawer. */
@@ -124,7 +111,6 @@ nav .symbol,#logout .symbol{width:19px;height:19px;stroke-width:1.7}
 #drawer nav{display:grid;gap:3px}
 #drawer nav a,#drawer #logout{min-height:45px;font-size:15px}
 
-#weather:not(:empty){margin-top:clamp(13px,1.85vh,20px)}
 #content{margin-top:var(--space);min-width:0}
 #content .view>header p,#content .view>.row:first-child p{font-size:14px;margin-top:3px}
 footer{font-size:.8rem;margin:23px 2px 0}
@@ -153,11 +139,11 @@ progress{width:100%;accent-color:var(--accent)}
 @media(max-width:1100px){
   :root{--gutter:24px}
   .bar{gap:16px}.dataset{padding-left:16px}
-  .shell>#primary a{font-size:14px;gap:7px}
+  .bar>#primary a{font-size:14px;gap:7px}
   .username{max-width:90px}
 }
 @media(max-width:960px){
-  :root{--gutter:18px;--space:16px;--card-height:116px}
+  :root{--gutter:18px;--space:16px}
   .bar{position:sticky;top:0;z-index:5;min-height:58px;padding:7px var(--gutter);margin-inline:calc(-1 * var(--gutter));
     background:color-mix(in srgb,var(--panel) 62%,transparent);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);gap:10px}
   #menu{display:flex;margin-left:-7px}
@@ -166,30 +152,23 @@ progress{width:100%;accent-color:var(--accent)}
   #account{display:none}
   .controls{gap:3px}
   .dataset{padding-left:12px;margin-left:3px}
-  #weather:not(:empty){margin-top:13px}
 }
 @media(max-width:690px){
-  :root{--gutter:14px;--radius:14px;--space:15px;--card-height:114px}
+  :root{--gutter:14px;--radius:14px;--space:15px}
   .dataset{display:none}
   h1{font-size:23px}
   .bar .brand{gap:5px;font-size:18px;letter-spacing:0}
   .bar .brand img{width:29px;height:29px}
   .bar{gap:5px}
-  #wall-toggle span{display:none}
   .controls{gap:0}
-  .weather-switch{margin:0 2px 0 0}
-  #wall-toggle{padding-left:9px;gap:6px}
   .panel{padding:14px}
   #content .view>header p,#content .view>.row:first-child p{font-size:13px}
 }
 @media(max-width:465px){
   :root{--gutter:12px}
   .bar .brand img{display:none}
-  #wall-toggle>.symbol{width:17px;height:17px}
   .bar .brand{font-size:17px}
   .bar{gap:2px}
-  #wall-toggle{padding-inline:8px 4px;height:34px}
-  #wall-expand{height:34px;padding-inline:3px 6px}
   .controls>button{width:37px;height:40px}
   .login .brand{font-size:21px}
   .login .brand img{width:34px;height:34px}
@@ -198,11 +177,8 @@ progress{width:100%;accent-color:var(--accent)}
 @media(max-width:365px){
   .bar .brand{font-size:15px}
   .controls>button{width:33px}
-  #wall-toggle i{width:28px}
-  #wall-expand{padding-inline:2px 5px}
 }
-@media(max-width:345px){#wall-toggle>.symbol{display:none}}
 @media(prefers-reduced-transparency:reduce){
-  :root{--glass:var(--panel)}.panel,.bar,.shell>#primary{background:var(--panel)}
+  :root{--glass:var(--panel)}.panel,.bar,.bar>#primary{background:var(--panel)}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

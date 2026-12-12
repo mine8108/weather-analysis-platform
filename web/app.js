@@ -3,7 +3,7 @@ import {api, state, esc, refresh, go, toast, embedded} from './common.js';
 const root=document.querySelector('#app');
 let openThresholds=false;
 const paths={
-  logo:'M6 18a4.5 4.5 0 0 1-.4-9 6.8 6.8 0 0 1 13 1.2A4 4 0 1 1 18 18Z',
+  wall:'M6 18a4.5 4.5 0 0 1-.4-9 6.8 6.8 0 0 1 13 1.2A4 4 0 1 1 18 18Z',
   import:'M6 18a4.5 4.5 0 0 1-.4-9 6.8 6.8 0 0 1 13 1.2A4 4 0 0 1 18 18M12 20v-9m-3.6 3.6L12 11l3.6 3.6',
   charts:'M2 20h20M5 19v-7m7 7V5m7 14V9',
   forecast:'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
@@ -24,6 +24,7 @@ const paths={
 };
 const icon=k=>`<svg class="symbol" aria-hidden="true" viewBox="0 0 24 ${k==='settings'?27:24}"><path d="${paths[k]}"/></svg>`;
 const pages={
+  wall:['天气墙','city-wall','renderWeather'],
   import:['数据导入','observations','renderImport'],charts:['可视化分析','observations','renderCharts'],
   forecast:['数值预报','forecast','renderForecast'],vision:['AI 读图解析','vision','renderVision'],
   export:['报告导出','observations','renderExport'],codec:['报文解码','vision','renderCodec'],
@@ -51,11 +52,11 @@ function login(register=false){
     ${state.previewEnabled?`<button id="offline" class="${state.configured?'':'primary'}">打开本地离线工作台</button>`:''}
     <a href="#admin" class="subtle">系统管理</a></div></main>`;
   on('#login',()=>login());on('#register',()=>login(true));
-  on('#offline',async()=>{await api('/api/offline',{});history.replaceState(null,'','./#import');await mount();});
+  on('#offline',async()=>{await api('/api/offline',{});history.replaceState(null,'','./#wall');await mount();});
   $('form').onsubmit=async e=>{
     e.preventDefault();
     const form=e.currentTarget,btn=form.querySelector('button');
-    try{btn.disabled=true;await api('/api/login',{...Object.fromEntries(new FormData(form)),register});history.replaceState(null,'','./#import');await mount();}
+    try{btn.disabled=true;await api('/api/login',{...Object.fromEntries(new FormData(form)),register});history.replaceState(null,'','./#wall');await mount();}
     catch(err){notify(err);}finally{btn.disabled=false;}
   };
 }
@@ -64,14 +65,11 @@ function summary(){
   if(!info)return;
   info.textContent=state.dataset?state.dataset.source+' · '+state.dataset.rows.toLocaleString('zh-CN')+' 条':'尚未导入数据';
   info.closest('a').title=info.textContent+' · 管理我的数据集';
+  const copy=$('#dataset-status');if(copy)copy.textContent=info.textContent;
   document.documentElement.dataset.theme=state.theme;
   $('#theme').innerHTML=icon(state.theme==='dark'?'sun':'moon');
 }
 document.addEventListener('session-refresh',summary);
-document.addEventListener('weather-visibility',e=>{
-  $('#wall-toggle')?.setAttribute('aria-checked',String(e.detail));
-  if($('#wall-expand')) $('#wall-expand').disabled=!e.detail;
-});
 // Move the same links between the wide header and native modal drawer.
 // Resizing must not re-render a page, lose an upload, or rerun any API call.
 function setupNavigation(){
@@ -86,7 +84,7 @@ function setupNavigation(){
       if(drawer.contains(focus)||account.contains(focus))menu.focus();
     }else{
       drawer.close();
-      bar.after(primary);
+      bar.querySelector('.controls').before(primary);
       account.append(secondary);
       if(focus===menu || focus===$('#close-drawer'))primary.querySelector('[aria-current]')?.focus();
     }
@@ -124,24 +122,21 @@ async function shell(){
   ${brand}
   <a href="#cloud" class="dataset" aria-label="管理我的数据集">${icon('cloud')}<span id="dataset"></span></a>
   <div class="controls">
-    <div class="weather-switch">
-      <button id="wall-toggle" role="switch" aria-checked="true" aria-label="天气墙" title="显示或隐藏天气墙">${icon('logo')}<span>天气墙</span><i></i></button>
-      <button id="wall-expand" title="展开天气墙" aria-label="展开天气墙" aria-controls="weather" aria-expanded="false">${icon('down')}</button>
-    </div>
     <button id="theme" aria-label="切换明暗主题" title="切换明暗主题"></button>
     <button id="settings" aria-label="设置" title="设置">${icon('settings')}</button>
     <details id="account">
       <summary aria-label="账户和更多功能" title="${user}"><span class="avatar">${icon('user')}</span><span class="username">${user}</span>${icon('down')}</summary>
       <div id="workspace-links">
         <div class="account-name">${icon('user')}<span>${user}</span></div>
+        <div id="dataset-status" class="muted"></div>
         <nav aria-label="个人与管理">${sectionLinks(['cloud','manual','admin'])}</nav>
         <button id="logout">${icon('exit')}退出登录</button>
       </div>
     </details>
   </div></header>
-  <nav id="primary" aria-label="工作台模块">${sectionLinks(['import','charts','forecast','vision','export','codec'])}</nav>
+  <nav id="primary" aria-label="工作台模块">${sectionLinks(['wall','forecast','charts','import','vision','codec','export'])}</nav>
   <div class="stage">
-    <div id="weather"></div><main id="content"></main>
+    <main id="content"></main>
     <footer>气象分析结果供学习参考，请以气象部门发布的预报为准。</footer>
   </div></div>
   <dialog id="drawer" aria-label="工作台导航">
@@ -167,24 +162,19 @@ async function shell(){
     const theme=state.theme==='dark'?'light':'dark';
     await api('/api/theme',{theme}); state.theme=theme;summary();
     if(['charts','forecast'].includes(route()))await render();
-    const wall=$('.wc-root');if(wall)wall.dataset.theme=theme;
   });
-  on('#settings',()=>{$('#clear').disabled=['cloud','manual','admin'].includes(route());$('#preferences').showModal();});
+  on('#settings',()=>{$('#clear').disabled=['wall','cloud','manual','admin'].includes(route());$('#preferences').showModal();});
   on('#clear',async()=>{
     if(!confirm('清除当前模块的会话数据？云端记录不受影响。'))return;
     await api('/api/reset',{tab:route()});$('#preferences').close();state.dateRange=null;document.dispatchEvent(new CustomEvent('module-reset',{detail:route()}));await refresh();await render();
   });
   on('#threshold-link',()=>{$('#preferences').close();openThresholds=true;go('charts');});
-  on('#wall-toggle',async()=>{await (await import('./forecast.js')).setWeatherVisible();});
-  on('#wall-expand',async()=>{await (await import('./forecast.js')).toggleWall();});
   on('#manage-cities',async()=>{
     $('#preferences').close();
-    await (await import('./forecast.js')).manageCities();
+    (await import('./city-wall.js')).manageCities();
   });
-  const weather=$('#weather');
-  import('./forecast.js').then(m=>m.renderWeather(weather)).catch(notify);
 }
-const route=()=>Object.hasOwn(pages,location.hash.slice(1))?location.hash.slice(1):'import';
+const route=()=>Object.hasOwn(pages,location.hash.slice(1))?location.hash.slice(1):'wall';
 async function render(){
   const page=route();
   if(!state.user){

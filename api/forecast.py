@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import Future, TimeoutError
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from uuid import uuid4
@@ -39,7 +40,8 @@ from modules.nwp.presentation import (
 from modules.nwp.time_window import beijing_time, beijing_times, calendar_forecast, future_hourly_forecast
 from modules.report.base import export_data_csv
 from modules.warn_rules import threshold_context
-from modules.weather_view_model import build_cards, city_id, number
+from modules.weather_scenes import RECOMMENDED, forecast_scene, places, scene_for
+from modules.weather_view_model import WEATHER_LABELS, build_cards, city_id, number
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 WEATHER = "https://api.open-meteo.com/v1/forecast"
@@ -60,6 +62,7 @@ _NAMES = {WEATHER: "Open-Meteo", AIR: "Open-Meteo AQ", SEARCH: "Open-Meteo 地�
 _BAD_ROW = (ValueError, TypeError, IndexError, KeyError, AttributeError, OverflowError)
 _cooldown = {}
 _wall_cache = OrderedDict()
+_wall_inflight = {}
 _observations = {}
 _model_meta = {}
 _lock = threading.Lock()
@@ -186,6 +189,9 @@ def _lookup(session, body):
     for city in CITY_LIBRARY:
         if query in (city["zh"], city["zh"] + "市") or query.casefold() == city["en"].casefold():
             return [city]
+    exact = [c for c in places().values() if query in (c["zh"], c["zh"] + "市", c["code"])]
+    if exact:
+        return [_normalize_city(c) for c in exact]
     coords = parse_lat_lon(query)
     if coords:
         lat, lon = coords
@@ -415,10 +421,66 @@ def _refresh_wall(session, batch, air):
     return found, failures
 
 
+def _shared_refresh(session, batch, air, name, ttl, force, started):
+    """Join concurrent misses per coordinate. Never hold the cache lock during I/O."""
+    owned, joined, entries, failures = {}, {}, {}, []
+    with _lock:
+        for city in batch:
+            key = city_id(city)
+            cached = _wall_cache.get((name, key))
+            if cached and (cached[0] >= started or (not force and started - cached[0] < ttl)):
+                entries[key] = cached
+            elif (name, key) in _wall_inflight:
+                joined[key] = _wall_inflight[name, key]
+            else:
+                owned[key] = city
+                _wall_inflight[name, key] = Future()
+
+    # Resolve all of our own points before waiting for overlapping batches.
+    if owned:
+        try:
+            found, failures = _refresh_wall(session, list(owned.values()), air)
+            stamp = time.monotonic()
+            entries.update({k: (stamp, v) for k, v in found.items() if k in owned})
+        finally:
+            with _lock:
+                for key in owned:
+                    item = entries.get(key)
+                    observed = bool(item and item[1].get("kind") == "observed")
+                    if observed:
+                        item = None  # City aggregates and quota errors are never shared.
+                    if item:
+                        _wall_cache[name, key] = item
+                        _wall_cache.move_to_end((name, key))
+                    _wall_inflight.pop((name, key)).set_result((item, observed))
+                while len(_wall_cache) > 256:
+                    _wall_cache.popitem(last=False)
+
+    deadline = time.monotonic() + 42
+    for key, job in joined.items():
+        try:
+            entry, rematch = job.result(timeout=max(0, deadline - time.monotonic()))
+        except TimeoutError:
+            continue
+        if entry:
+            entries[key] = entry
+        elif air and rematch:
+            # Match city-level observations again using this user's own place name.
+            city = next(c for c in batch if city_id(c) == key)
+            try:
+                _, observed = _backup_air(session, city, datetime.now(BEIJING), allow_owm=False)
+                if observed:
+                    entries[key] = (time.monotonic(), observed)
+            except HTTPException as exc:
+                failures.append(exc.detail)
+    return entries, failures
+
+
 def _wall(session, *, update, force=False):
     cities, visible = _preferences(session)
     active = (session.state.get("fc_result_context") or {}).get("city_id")
-    ids = [city_id(c) for c in cities]
+    selected = {city_id(c): c for c in cities}
+    ids = list(selected)
     data, notices = {}, []
     now = time.monotonic()
     share = visible and not session.offline and session.client is not None
@@ -433,31 +495,32 @@ def _wall(session, *, update, force=False):
                         cache[key] = entry
         cache = {k: v for k, v in cache.items() if k in ids and now - v[0] < 7200
                  and (v[1].get("kind") != "observed" or
-                      (now - v[0] < 600 and datetime.now(BEIJING).replace(tzinfo=None)
+                      (v[1].get("city") == airq.city_name(selected[k]) and now - v[0] < 600
+                       and datetime.now(BEIJING).replace(tzinfo=None)
                        - datetime.fromisoformat(v[1]["valid_at"]) <= timedelta(hours=4)))}
         pending = [i for i in ids if force or i not in cache or now - cache[i][0] >= ttl]
         found = {}
         if pending and visible and update:
-            found, failures = _refresh_wall(session, [c for c in cities if city_id(c) in pending], air)
-            for key, value in found.items():
-                cache[key] = (now, value)
+            batch = [c for c in cities if city_id(c) in pending]
             if share:
-                with _lock:
-                    for key in found:
-                        if found[key].get("kind") == "observed":
-                            continue  # City aggregates must not be reassigned by coordinate.
-                        _wall_cache[name, key] = cache[key]
-                        _wall_cache.move_to_end((name, key))
-                    while len(_wall_cache) > 256:
-                        _wall_cache.popitem(last=False)
+                found, failures = _shared_refresh(session, batch, air, name, ttl, force, now)
+            else:
+                rows, failures = _refresh_wall(session, batch, air)
+                found = {k: (time.monotonic(), value) for k, value in rows.items()}
+            cache.update(found)
             if len(found) < len(pending):
                 what = "空气质量" if air else "城市天气"
                 notices.append(f"{len(pending) - len(found)} 座城市的{what}未更新。"
                                + (failures[-1] if failures else "未返回有效数值。"))
         session.state["wall_" + name] = cache
         data[name] = {k: dict(v[1], stale=k in pending and k not in found) for k, v in cache.items()}
-    return {"visible": visible, "cities": cities, "maximum": MAX_CITIES,
-            "cards": build_cards(cities, data["weather"], data["air"], active_city=active),
+    cards = build_cards(cities, data["weather"], data["air"], active_city=active)
+    for city, card in zip(cities, cards, strict=True):
+        wx = data["weather"].get(card["id"], {})
+        # On first load, avoid downloading an expired scene just before the fresh one.
+        show = visible and card["loaded"] and (update or not card["stale"])
+        card["art"] = scene_for(city, wx.get("code"), card["is_day"]) if show else None
+    return {"visible": visible, "cities": cities, "maximum": MAX_CITIES, "cards": cards,
             "message": " ".join(notices), "today": datetime.now(BEIJING).date().isoformat()}
 
 
@@ -585,7 +648,7 @@ def _air_forecast(session, city, days, as_of):
 
 def _current(session, city):
     params = {"latitude": city["lat"], "longitude": city["lon"], "timezone": "Asia/Shanghai",
-              "current": ",".join(k for k in _FC_HOURLY if k != "precipitation_probability"),
+              "current": ",".join(k for k in _FC_HOURLY if k != "precipitation_probability") + ",is_day",
               "wind_speed_unit": "ms", "temperature_unit": "celsius", "precipitation_unit": "mm"}
     params["models"] = sources.MODEL
     cached = session.state.get("fc_current")
@@ -597,6 +660,7 @@ def _current(session, city):
         raise HTTPException(502, BAD_DATA)
     result = {name: number(cur.get(raw)) for name, raw in FIELDS.items()}
     result["valid_at"] = cur.get("time")
+    result["is_day"] = number(cur.get("is_day"))
     session.state["fc_current"] = (params, time.monotonic(), result)
     return result
 
@@ -728,9 +792,10 @@ def _query(session, body):
         raise HTTPException(400, "请选择有效的 GFS 供应渠道。")
     city = _query_city(session, body)
     source = body.get("source")
-    if source not in ("import", "charts", "forecast", "vision", "export", "codec", "manual", "admin", "cloud"):
+    if source not in ("wall", "import", "charts", "forecast", "vision", "export", "codec", "manual", "admin", "cloud"):
         source = "forecast"
     intent = make_intent(city, days, model=model, source_route=source)
+    intent["city"]["region"] = places().get(city_id(city), {}).get("province") or city.get("region", "")
     as_of = intent["requested_at"]
     full, used, notices = _forecast_source(session, city, days, as_of, provider)
     draft = {}
@@ -762,17 +827,19 @@ def _query(session, body):
 
 
 def _query_city(session, body):
-    if body.get("city_id"):
-        city = next((c for c in _preferences(session)[0] + _suggestions()
-                     if city_id(c) == body["city_id"]), None)
-    else:
-        city = _normalize_city({"zh": "坐标", "lat": body.get("lat"), "lon": body.get("lon")})
+    point = None
+    key = body.get("city_id")
+    if key is None:
+        point = _normalize_city({"zh": "坐标", "lat": body.get("lat"), "lon": body.get("lon")})
+        if point:
+            point["zh"] = f"{point['lat']:.3f}°, {point['lon']:.3f}°"
+            key = city_id(point)
+    if isinstance(key, str):
+        selected = next((c for c in _preferences(session)[0] if city_id(c) == key), None)
+        city = selected or places().get(key) or session.state.get("place_lookup", {}).get(key) or point
         if city:
-            city["zh"] = f"{city['lat']:.2f}°, {city['lon']:.2f}°"
-            city = next((c for c in _preferences(session)[0] if city_id(c) == city_id(city)), city)
-    if not city:
-        raise HTTPException(400, "该城市或坐标无效，请重新选择。")
-    return city
+            return _normalize_city(city)
+    raise HTTPException(400, "该城市或坐标无效，请重新选择。")
 
 
 def _query_air(session, city, days, as_of, notices):
@@ -853,9 +920,26 @@ def _result(session, state):
                    three_end=frame.loc[rain3.index[-1], "timestamp"] if len(rain3) else None)
     summary["hours"] = ctx["days"] * 24
     summary["precipitation_complete"] &= summary["valid_rain_hours"] == summary["hours"]
+    daily = daily_forecasts(frame, ctx["future_data"])
+    for day in daily:
+        day["art"] = forecast_scene(ctx["city"], day["condition"])
+    if current:
+        stamp = current.get("valid_at")
+        is_day = current.get("is_day")
+        if is_day not in (0, 1) and stamp:
+            # Same local solar-hour estimate as the alternate GFS wall source.
+            # It is used only for illustration if the provider lacks a day flag.
+            try:
+                hour = beijing_time(stamp).hour
+                is_day = 6 <= (hour - 8 + ctx["city"]["lon"] / 15) % 24 < 18
+            except (ValueError, TypeError, OverflowError):
+                is_day = None
+        code = number(current.get("weather_code"))
+        current = dict(current, condition=WEATHER_LABELS.get(code, "天气未知"),
+                       art=scene_for(ctx["city"], code, is_day, large=True) if is_day is not None else None)
     return {"context": {k: v for k, v in ctx.items() if k not in ("data", "future_data")},
             "previous": bool(state.get("_forecast_previous_result")), "summary": summary,
-            "daily": daily_forecasts(frame, ctx["future_data"]),
+            "daily": daily,
             "current": current, "trend": _trend(ctx, {}, dark), **_air_panel(air, extra.get("air_info"), dark),
             "notices": extra["notices"], "analysis": analysis,
             "life": [{**indices[key], "name": name} for key, (_, name) in LIFE_INDEX_META.items()
@@ -974,7 +1058,8 @@ def _verification(session, body):
 
 
 def _suggestions():
-    return [city for city in CITY_LIBRARY if city["zh"] in ("北京", "杭州", "南昌")]
+    by_name = {c["zh"]: c for c in places().values()}
+    return [_normalize_city(by_name[name]) for name in RECOMMENDED]
 
 
 def _dispatch(session, path, body):
@@ -984,8 +1069,17 @@ def _dispatch(session, path, body):
         result = _wall(session, update=body.get("update") is True, force=body.get("force") is True)
     elif path == "preferences":
         result = _save_preferences(session, body)
+    elif path == "directory":
+        result = {"cities": list(places().values())}
     elif path == "search":
-        result = {"cities": _lookup(session, body)}
+        matches = _lookup(session, body)
+        recent = session.state.setdefault("place_lookup", OrderedDict())
+        result = {"cities": matches, "ids": [city_id(c) for c in matches]}
+        for key, place in zip(result["ids"], matches, strict=True):
+            recent[key] = place
+            recent.move_to_end(key)
+        while len(recent) > 40:
+            recent.popitem(last=False)
     elif path == "forecast":
         result = _query(session, body) if body else _result(session, session.state)
     elif path == "air":
@@ -1011,9 +1105,7 @@ def _dispatch(session, path, body):
     else:
         raise HTTPException(404)
     if path in ("weather", "preferences") and not result["cities"]:
-        suggestions = _suggestions()
-        result["suggestions"] = suggestions
-        result["cards"] = build_cards(suggestions, {})
+        result["suggestions"] = _suggestions()
     return json_response(result)
 
 
@@ -1037,6 +1129,7 @@ async def _endpoint(request):
 routes = [
     Route("/api/weather", _endpoint, methods=["GET", "POST"]),
     Route("/api/forecast", _endpoint, methods=["GET", "POST"]),
+    Route("/api/weather/directory", _endpoint, methods=["GET"]),
     *(Route(f"/api/weather/{name}", _endpoint, methods=["POST"]) for name in ("preferences", "search")),
     *(Route(f"/api/forecast/{name}", _endpoint, methods=["POST"])
       for name in ("previous", "trend", "download", "verify", "variable", "air")),

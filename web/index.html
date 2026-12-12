@@ -13,9 +13,17 @@
   <link rel="stylesheet" href="web/observations.css">
   <link rel="stylesheet" href="web/forecast.css">
   <link rel="stylesheet" href="web/vision.css">
+  <link rel="stylesheet" href="web/city-wall.css">
   <script type="module" src="web/app.js"></script>
 </head>
 <body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+<defs><filter id="evening-grade" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+ <feColorMatrix in="SourceGraphic" type="matrix" result="blueHour" values=".255 .018 -.082 0 .053   .058 .254 -.042 0 .085  -.052 .08 .366 0 .128  0 0 0 1 0"/>
+ <feColorMatrix in="SourceGraphic" type="matrix" result="lamps" values="1.06 -.31 -.73 0 -.04   .53 -.155 -.365 0 -.02  .08 -.02 -.06 0 0  0 0 0 1 0"/>
+ <feComposite in="blueHour" in2="lamps" operator="arithmetic" k1="0" k2="1" k3="1" k4="0"/>
+</filter></defs>
+</svg>
   <div id="app"><div class="boot" role="status">正在连接工作台…</div></div>
   <div id="notice" role="status" hidden></div>
   <noscript>请启用 JavaScript 使用气象工作台。</noscript>

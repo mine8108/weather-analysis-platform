@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from contextlib import asynccontextmanager, suppress
@@ -25,6 +26,7 @@ from api.core import ROOT, Session, download, json_response
 
 log = logging.getLogger(__name__)
 COOKIE = "weather_session"
+VERSIONED_ART = re.compile(r"/static/weather/art/(?:cards|scenes)/[a-z-]+\.[0-9a-f]{12}\.webp")
 IDLE = 3600
 PUBLIC = {"/api/session", "/api/login", "/api/logout", "/api/offline", "/api/admin/unlock",
           "/api/admin/lock"}
@@ -153,8 +155,12 @@ async def guard(request, call_next):
         result.headers["X-Frame-Options"] = "SAMEORIGIN"
     if request.url.path.startswith("/api/") and request.url.path != "/api/plotly.js":
         result.headers["Cache-Control"] = "no-store"
-    elif request.url.path in {"/web/forecast.js", "/web/forecast.css", "/weather-ui/weather.js"}:
-        # These files use stable URLs and must match the active forecast API.
+    elif result.status_code in (200, 206, 304) and VERSIONED_ART.fullmatch(request.url.path):
+        result.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        result.headers["Content-Type"] = "image/webp"
+    elif (request.url.path.startswith("/web/") and request.url.path.endswith((".css", ".js"))) or (
+            request.url.path == "/weather-ui/weather.js"):
+        # Stable module URLs must be revalidated against the active workbench.
         result.headers["Cache-Control"] = "no-cache"
     return result
 
