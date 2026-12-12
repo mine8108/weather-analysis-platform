@@ -90,12 +90,12 @@
 .forecast-view .fc-query input, .forecast-view .fc-query select { width: 100% }
 .forecast-view [data-fc-status]:not(:empty) { margin-top: 12px; font-size: 14px }
 .forecast-view[aria-busy] button { pointer-events: none; opacity: .7 }
-.forecast-view .fc-metrics, .forecast-view .fc-life { display: flex; flex-wrap: wrap; gap: 14px 0 }
-.forecast-view .fc-metrics article, .forecast-view .fc-life article {
+.forecast-view .fc-metrics { display: flex; flex-wrap: wrap; gap: 14px 0 }
+.forecast-view .fc-metrics article {
   display: flex; flex: 1 1 21%; flex-direction: column; gap: 5px; line-height: 1.4;
   padding: 2px 16px; border-left: 1px solid var(--line); overflow-wrap: anywhere;
 }
-.forecast-view article:nth-child(4n+1) { padding-left: 0; border-left: 0 }
+.forecast-view .fc-metrics article:nth-child(4n+1) { padding-left: 0; border-left: 0 }
 .forecast-view .fc-metrics strong { font-size: clamp(18px, 1.4vw, 24px); font-variant-numeric: tabular-nums; font-weight: 640 }
 .forecast-view article small, .forecast-view article span { color: var(--muted); font-size: 13px }
 .forecast-view .fc-options { align-items: center; gap: 18px }
@@ -103,7 +103,7 @@
 .forecast-view .fc-options input { width: 16px; height: 16px; accent-color: var(--accent) }
 .forecast-view .fc-options select { width: auto; min-height: 32px; padding: 4px 9px }
 .forecast-view .fc-risks:empty, .forecast-view .grid:empty { display: none }
-.forecast-view .fc-risks article { padding: 5px 12px; margin-bottom: 10px; border-left: 2px solid #e9a641 }
+.forecast-view .fc-risks article { padding: 5px 12px; border-left: 2px solid #e9a641 }
 .forecast-view .fc-alert { color: var(--danger) }
 .forecast-view .fc-verify form { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); align-items: end; margin-block: 14px }
 .forecast-view .fc-verify input[type=file] { width: 100%; font-size: 13px; padding: 10px 8px; }
@@ -123,8 +123,8 @@
 }
 @media (max-width: 1020px) {
   .forecast-view .fc-query, .forecast-view .fc-verify form { grid-template-columns: 1fr 1fr }
-  .forecast-view .fc-metrics article, .forecast-view .fc-life article { flex: 1 1 48% }
-  .forecast-view article:nth-child(odd) { padding-left: 0; border-left: 0 }
+  .forecast-view .fc-metrics article { flex: 1 1 48% }
+  .forecast-view :not(.fc-range) > .fc-metrics article:nth-child(odd) { padding-left: 0; border-left: 0 }
 }
 @media (max-width: 660px) {
   .weather-view .wc-toolbar { gap: 5px }
@@ -136,9 +136,88 @@
   .weather-view .wc-strip { gap: 10px }
   .weather-view .wc-expanded .wc-title-group { flex-basis: 100% }
   .forecast-view .fc-options { gap: 10px }
-  .forecast-view .fc-metrics article, .forecast-view .fc-life article { padding-right: 5px }
+  .forecast-view .fc-metrics article { padding-right: 5px }
   .forecast-view .fc-query button, .forecast-view .fc-verify label:has(input[type=file]) { grid-column: 1/-1 }
   .forecast-view .fc-verify form .primary { grid-column: 1/-1; justify-self: stretch }
+}
+
+/* Keep the summary, practical advice and statistics in reading order. */
+.fc-advice { container: advice / inline-size; font-variant-numeric: tabular-nums }
+.fc-advice dl, .fc-advice dd { margin: 0 }
+.fc-brief, .fc-risks { display: grid; gap: 8px }
+.fc-brief h2 { margin-bottom: 2px }
+.fc-brief small, .fc-advice dt, .fc-detail, .fc-score, .fc-advice .fc-method {
+  font-size: 14px; line-height: 1.6; color: var(--muted);
+}
+.fc-brief small, .fc-advice .fc-method, .fc-extra .fc-detail { font-size: 13px }
+.fc-advice > section {
+  margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line);
+}
+.fc-advice h3 { margin-bottom: 14px }
+.fc-guide .grid { margin-top: 20px; gap: 16px 32px; grid-template-columns: repeat(auto-fit,minmax(min(100%,360px),1fr)) }
+.fc-guide aside h3 { margin: 0; font-size: 15px }
+.fc-guide li + li { margin-top: 5px }
+.fc-life { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr) }
+.fc-life > div { display: grid; align-content: start; gap: 5px; padding-inline: clamp(10px,.85cqi,13px) }
+.fc-life > div + div { border-left: 1px solid var(--line) }
+.fc-life > div:first-child { padding-left: 0 }
+.fc-life > div:last-child { padding-right: 0 }
+.fc-life dt { display: flex; align-items: center; gap: 8px; font-weight: 520 }
+/* Colours identify a category, even if another index is unavailable. */
+.fc-life dt::before {
+  content: ""; flex: 0 0 10px; height: 10px; border-radius: 3px; background: var(--accent);
+}
+.fc-life [data-index-name="穿衣指数"]::before { background: #fb6255 }
+.fc-life [data-index-name="带伞建议"]::before { background: #2878ff }
+.fc-life [data-index-name="体感舒适度"]::before { background: #00b4a2 }
+.fc-life [data-index-name="运动指数"]::before { background: #66b918 }
+.fc-life [data-index-name="紫外线"]::before { background: #9554ee }
+.fc-life [data-index-name="洗车指数"]::before { background: #00a6df }
+.fc-life [data-index-name="晾晒指数"]::before { background: #f9a20d }
+.fc-life strong { font-size: 16px; line-height: 1.5; font-weight: 650 }
+.fc-score { white-space: nowrap; font-weight: 500 }
+.fc-life .fc-detail { word-break: keep-all; overflow-wrap: anywhere; text-wrap: balance }
+.fc-range .fc-metrics span, .fc-method { text-wrap: balance }
+.fc-range .fc-metrics, .fc-range .fc-extra {
+  display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); row-gap: 16px;
+}
+.fc-range .fc-metrics article { padding-block: 0; gap: 4px }
+.fc-range .fc-metrics strong { font-size: 20px; font-weight: 650 }
+.fc-range .fc-metrics small { font-size: 14px }
+.fc-range .fc-metrics span:empty { display: none }
+.fc-range .fc-method { margin-top: 12px }
+.fc-range .fc-extra { margin-top: 15px; padding-top: 14px; border-top: 1px solid var(--line) }
+.fc-extra > div { display: flex; flex-wrap: wrap; gap: 3px 9px; align-content: start; align-items: baseline }
+.fc-extra > div + div { padding-left: 17px }
+.fc-extra dd:not(.fc-detail) { font-size: 14px; font-weight: 620; white-space: nowrap }
+.fc-extra .fc-detail { flex-basis: 100% }
+
+/* Switch to aligned rows before seven independent columns become too narrow. */
+@container advice (max-width: 1119px) {
+  .fc-life { grid-auto-flow: row }
+  .fc-life > div, .fc-life > div + div {
+    grid-template-columns: 19% 28% 1fr; align-items: baseline;
+    gap: 2px 12px; padding: 8px 0; border-left: 0;
+  }
+  .fc-life > div + div { border-top: 1px solid var(--line) }
+  .fc-life > div:first-child { padding-top: 0 }
+  .fc-life > div:last-child { padding-bottom: 0 }
+  .fc-life strong { font-size: 15px }
+}
+@container advice (max-width: 880px) {
+  .fc-range .fc-metrics, .fc-range .fc-extra { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .fc-range .fc-metrics article:nth-child(odd), .fc-extra > div:nth-child(odd) { padding-left: 0; border-left: 0 }
+}
+@container advice (max-width: 510px) {
+  .fc-advice > section { margin-top: 16px; padding-top: 15px }
+  .fc-advice h3 { margin-bottom: 12px }
+  .fc-life > div, .fc-life > div + div { grid-template-columns: 6.1rem minmax(0,1fr) }
+  .fc-life .fc-detail { grid-column: 2 }
+  .fc-range .fc-metrics strong { font-size: 18px }
+  .fc-range .fc-extra { grid-template-columns: 1fr; gap: 8px }
+  .fc-extra > div + div { padding-left: 0 }
+  .fc-extra dd:not(.fc-detail) { margin-left: auto }
+  .fc-extra .fc-detail { text-align: right }
 }
 
 /* The city and the weather have independent layers. The sky and precipitation

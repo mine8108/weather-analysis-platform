@@ -301,26 +301,43 @@ function advice(data) {
   const risks = [...a.warnings, ...a.coupling];
   const recommendations = (title, list) => list.length ? `<aside><h3>${title}</h3><ul>
     ${list.map(item => `<li>${esc(item)}</li>`).join('')}</ul></aside>` : '';
-  return `<section class="panel stack"><h2>预报分析与建议</h2>
-    <p>${esc(a.summary)}</p>
-    <div class="fc-risks">${risks.map(item => `<article><strong>${esc(item.type)} · ${esc(item.level || item.severity)} ${esc(item.level_num || '')}</strong>
-      <p>${esc(item.detail)}</p></article>`).join('')}</div>
-    <small class="muted">${risks.length ? '' : '有效时次未触发本工具的风险阈值。'}阈值提示用于学习分析，实际行动请以当地气象部门发布的预警为准。</small>
-    <h3>生活出行指南</h3>
-    <div class="fc-life">${life.map(v => `<article><small>${esc(v.name)}</small><strong>${esc(v.level)} · ${esc(typeof v.score === 'number' ? +v.score.toFixed(1) : v.score)}</strong>
-      <span>${esc(v.advice)}</span></article>`).join('') || '<p class="muted">当前资料不足。</p>'}</div>
-    <div class="grid">${recommendations('出行建议', a.recommendations.travel)}${recommendations('农业建议', a.recommendations.agri)}</div>
-    <h3>变化特征与数据范围</h3>
-    <div class="fc-metrics">
-      ${metric('日最高气温变化', units(trend.diff_mean, ' °C'), Number.isFinite(trend.diff_mean)
-        ? `末段与首段各 ${trend.block_days} 日均值之差` : '有效日数不足')}
-      ${metric('日际波动', trend.volatility, '标准差 ' + units(trend.overall_std, ' °C'))}
-      ${metric('最长连续高温', p.consecutive_hot + ' 天', p.hot_streak.length ? p.hot_streak.at(0) + ' 起' : '')}
-      ${metric('最大日较差', units(p.diurnal.max_range[0], ' °C'), p.diurnal.max_range[1])}
-    </div>
-    <p class="muted">${Number.isFinite(trend.diff_std) ? `首尾两段日最高气温标准差的平方和开方为 ${units(trend.diff_std,' °C')}。` : ''}
-      平均日较差 ${units(p.diurnal.mean_range, ' °C')} · 最低气温达到 25°C 共 ${p.diurnal.warm_nights} 天 · 最长连续降水 ${p.consecutive_rain} 天。
-      ${esc(p.precip_summary || '')}${p.max_6h_precip ? `最大 6 小时分段降水 ${units(p.max_6h_precip[0], ' mm')}，从 ${dateText(p.max_6h_precip[1])} 起。` : ''}</p>
+  const extra = (label, value, note) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd>
+    ${note ? `<dd class="fc-detail">${esc(note)}</dd>` : ''}</div>`;
+  const phrases = text => esc(text).replace(/[，、+]/g, '$&<wbr>');
+  return `<section class="panel fc-advice">
+    <header class="fc-brief">
+      <h2>预报分析与建议</h2>
+      <p>${esc(a.summary)}</p>
+      <div class="fc-risks">${risks.map(item => `<article><strong>${esc(item.type)} · ${esc(item.level || item.severity)} ${esc(item.level_num || '')}</strong>
+        <p>${esc(item.detail)}</p></article>`).join('')}</div>
+      <small>${risks.length ? '' : '有效时次未触发本工具的风险阈值。'}阈值提示用于学习分析，实际行动请以当地气象部门发布的预警为准。</small>
+    </header>
+    <section class="fc-guide">
+      <h3>生活出行指南</h3>
+      ${life.length ? `<dl class="fc-life">${life.map(v => `<div>
+        <dt data-index-name="${esc(v.name)}">${esc(v.name)}</dt>
+        <dd><strong>${esc(v.level)}</strong> <span class="fc-score">· ${esc(typeof v.score === 'number' ? +v.score.toFixed(1) : v.score)}</span></dd>
+        <dd class="fc-detail">${phrases(v.advice)}</dd>
+      </div>`).join('')}</dl>` : '<p class="muted">当前资料不足。</p>'}
+      <div class="grid">${recommendations('出行建议', a.recommendations.travel)}${recommendations('农业建议', a.recommendations.agri)}</div>
+    </section>
+    <section class="fc-range">
+      <h3>变化特征与数据范围</h3>
+      <div class="fc-metrics">
+        ${metric('日最高气温变化', units(trend.diff_mean, ' °C'), Number.isFinite(trend.diff_mean)
+          ? `末段与首段各 ${trend.block_days} 日均值之差` : '有效日数不足')}
+        ${metric('日际波动', trend.volatility, '标准差 ' + units(trend.overall_std, ' °C'))}
+        ${metric('最长连续高温', p.consecutive_hot + ' 天', p.hot_streak.length ? p.hot_streak.at(0) + ' 起' : '')}
+        ${metric('最大日较差', units(p.diurnal.max_range[0], ' °C'), p.diurnal.max_range[1])}
+      </div>
+      ${Number.isFinite(trend.diff_std) ? `<p class="fc-method">首尾两段日最高气温标准差的平方和开方为 ${units(trend.diff_std,' °C')}。</p>` : ''}
+      <dl class="fc-extra">
+        ${extra('平均日较差', units(p.diurnal.mean_range, ' °C'))}
+        ${extra('最低气温达到 25°C', `共 ${p.diurnal.warm_nights} 天`)}
+        ${extra('最长连续降水', p.consecutive_rain + ' 天', p.precip_summary)}
+        ${p.max_6h_precip ? extra('最大 6 小时分段降水', units(p.max_6h_precip[0], ' mm'), `从 ${dateText(p.max_6h_precip[1])} 起`) : ''}
+      </dl>
+    </section>
   </section>`;
 }
 
