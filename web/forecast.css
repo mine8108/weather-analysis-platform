@@ -434,6 +434,7 @@
   background:color-mix(in srgb,#13887c 7%,transparent)}
 .forecast-view .fc-native b{color:var(--text);font-weight:620}
 .forecast-view .fc-days ul{
+  --days:7;
   display:grid;grid-template-columns:repeat(var(--days),minmax(136px,1fr));overflow-x:auto;
   list-style:none;margin:12px 0 8px;padding:2px 0 10px;scroll-snap-type:x proximity;scrollbar-width:thin
 }

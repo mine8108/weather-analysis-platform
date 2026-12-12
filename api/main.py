@@ -153,6 +153,9 @@ async def guard(request, call_next):
         result.headers["X-Frame-Options"] = "SAMEORIGIN"
     if request.url.path.startswith("/api/") and request.url.path != "/api/plotly.js":
         result.headers["Cache-Control"] = "no-store"
+    elif request.url.path in {"/web/forecast.js", "/web/forecast.css", "/weather-ui/weather.js"}:
+        # These files use stable URLs and must match the active forecast API.
+        result.headers["Cache-Control"] = "no-cache"
     return result
 
 
