@@ -186,7 +186,7 @@ python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
+其余用例用 pytest 运行全部（当前共 **698** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
