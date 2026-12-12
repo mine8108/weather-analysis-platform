@@ -25,16 +25,15 @@ def test_catalogue_has_no_defects():
     assert problems == [], "catalogue 存在缺陷：%s" % problems
 
 
-def test_every_catalogue_variable_exists_in_cds_enum():
-    """catalogue 里的每个变量都必须在该数据集的实际枚举中。"""
+def test_catalogue_covers_the_exact_cds_enum():
+    """同时防止错误名称和目录遗漏。"""
     from modules.era5_guide import ERA5_PRODUCTS
-    bad = []
     for product, meta in ERA5_PRODUCTS.items():
-        allowed = set(ENUMS[meta["dataset"]]["variables"])
-        for name in meta["variables"]:
-            if name not in allowed:
-                bad.append("%s / %s" % (product, name))
-    assert bad == [], "以下变量在 CDS 枚举中不存在：%s" % bad
+        assert set(meta["variables"]) == set(ENUMS[meta["dataset"]]["variables"]), product
+        ids = [v["param_id"] for v in meta["variables"].values()]
+        assert len(ids) == len(set(ids)), "每个产品内的 GRIB 参数号应唯一"
+        names = [v["nc_name"] for v in meta["variables"].values()]
+        assert len(names) == len(set(names)), "每个产品内的 NetCDF 变量名应唯一"
 
 
 def test_unsupported_variables_are_really_unsupported():
@@ -222,12 +221,76 @@ def test_field_count_exceeds_land_limit_for_typical_request():
     assert two > meta["field_limit"]
 
 
-def test_available_years_starts_at_1950_and_excludes_current_year():
-    from datetime import datetime
-    from modules.era5_guide import available_years
-    years = available_years()
-    assert years[0] == 1950
-    assert years[-1] == datetime.now().year - 1
+def test_years_follow_product_coverage_including_recent_data():
+    from datetime import datetime, timezone
+    from modules.era5_guide import available_years, LAND, MONTHLY, SINGLE, PRESSURE
+    for key, start in [(LAND, 1950), (MONTHLY, 1950), (SINGLE, 1940), (PRESSURE, 1940)]:
+        years = available_years(key)
+        assert years[0] == start and years[-1] == datetime.now(timezone.utc).year
+
+
+def test_calendar_and_fields_match_real_batches():
+    from modules.era5_guide import LAND, ERA5_PRODUCTS, build_payload, request_batches, field_count
+    names = list(ERA5_PRODUCTS[LAND]["variables"])
+    data = build_payload(LAND, [2023, 2024], [2], names, area=[41, 115, 39, 118])
+    plan = request_batches(LAND, data)
+    fixed = [p for p in plan if "year" not in p]
+    assert len(fixed) == 1 and len(fixed[0]["variable"]) == 10
+    assert set(fixed[0]) == {"variable", "data_format", "download_format"}
+    assert sum(map(field_count, plan)) == 10 + 50 * (28 + 29) * 24
+    assert max(map(field_count, plan)) <= 12000
+    assert all(p["month"] == "02" and p["day"][-1] == ("29" if p["year"] == "2024" else "28")
+               for p in plan if "year" in p)
+
+
+def test_monthly_hourly_mode_and_mixed_single_grids():
+    from modules.era5_guide import MONTHLY, MONTH_BY_HOUR, SINGLE, build_payload, request_batches
+    data = build_payload(MONTHLY, [2024], [7], ["2m_temperature"], by_hour=True, times=["12:00", "00:00"])
+    assert data["product_type"] == [MONTH_BY_HOUR] and data["time"] == ["00:00", "12:00"]
+    assert "day" not in data and request_batches(MONTHLY, data) == [data]
+    data = build_payload(SINGLE, [1945], [7], ["2m_temperature", "mean_wave_period"], days=[1], times=["13:00"])
+    assert [r["variable"] for r in request_batches(SINGLE, data)] == [["2m_temperature"], ["mean_wave_period"]]
+
+
+def test_land_monthly_preserves_analysis_and_forecast_fields():
+    from modules.era5_guide import (ERA5_PRODUCTS, MONTHLY, MONTH_BY_HOUR, MONTH_MEAN,
+                                    build_payload, request_batches, field_count)
+    names = ["2m_temperature", "total_precipitation", "soil_temperature_level_4"]
+    payload = build_payload(MONTHLY, [2024], [6, 7], names, by_hour=True, times=["00:00", "06:00"])
+    parts = request_batches(MONTHLY, payload)
+    assert [p["variable"] for p in parts] == [names[:2], names[2:]]
+    assert sum(map(field_count, parts)) == 12
+
+    # 线上实测时，混合编码的 29 个 fc 变量只返回 23 个，另 6 个必须单独请求。
+    all_dynamic = [n for n, v in ERA5_PRODUCTS[MONTHLY]["variables"].items() if not v["invariant"]]
+    payload = build_payload(MONTHLY, [2024], [7], all_dynamic, by_hour=True, times=["00:00"])
+    parts = request_batches(MONTHLY, payload)
+    assert sorted(len(p["variable"]) for p in parts) == [6, 21, 23]
+    assert sorted(n for p in parts for n in p["variable"]) == sorted(all_dynamic)
+
+    # 跨问题时段的起止月份。每个变量的每个年月只能出现一次。
+    payload = build_payload(MONTHLY, [2022, 2023, 2024], [2, 3, 8, 9], names)
+    seen = set()
+    for part in request_batches(MONTHLY, payload):
+        for y in part["year"]:
+            for m in part["month"]:
+                for v in part["variable"]:
+                    assert (y, m, v) not in seen
+                    seen.add((y, m, v))
+                    corrected = v == "total_precipitation" and "2022-09" <= f"{y}-{m}" <= "2024-02"
+                    assert part["product_type"] == [MONTH_BY_HOUR if corrected else MONTH_MEAN]
+                    assert part["time"] == ["00:00"]
+    assert len(seen) == 3 * 4 * len(names)
+
+
+def test_land_first_hour_only_skips_unavailable_forecasts():
+    from modules.era5_guide import LAND, build_payload, request_batches, field_count
+    payload = build_payload(LAND, [1950], [1], ["2m_temperature", "soil_temperature_level_1"],
+                            days=[1, 2], times=["00:00", "01:00"])
+    parts = request_batches(LAND, payload)
+    assert sum(map(field_count, parts)) == 7
+    assert all("2m_temperature" not in p["variable"] or "01" not in p["day"] or "00:00" not in p["time"]
+               for p in parts)
 
 
 # ============================================================

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = """
     __init__ ai_report_model analysis_service analyzer aqi chart_core chart_theme
     city_catalog city_landmarks codec data_quality dataset design_tokens era5_guide
-    era5_script_pack forecast_context gfs_cache manual observation_io observations
+    era5_script_pack era5_variables forecast_context gfs_cache manual observation_io observations
     reporter supabase_backend verify vision_service vision_transport visualizer
     warn_rules weather_view_model
     nwp/__init__ nwp/calc nwp/contract nwp/figures nwp/presentation nwp/time_window
@@ -26,6 +26,7 @@ API = "__init__ accounts core forecast main observations vision".split()
 WEB = """
     index.html style.css app.js common.js workspace.js
     observations.js observations.css forecast.js forecast.css vision.js vision.css
+    era5-guide.html era5-guide.css era5-guide.pdf era5-example.csv
     fonts/noto-sans-sc-ui.woff2 fonts/OFL.txt
 """.split()
 ART = """

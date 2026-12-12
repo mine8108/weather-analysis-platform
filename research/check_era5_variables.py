@@ -4,8 +4,8 @@
 增删或改名变量，仓库内的测试发现不了——它们只锁本地一致性，不联网。本脚本用 CDS
 公开的 process 描述接口做真实核对，**不需要 CDS 账号与 API Key**。
 
-核对两个方向：
-1. 本地展示的变量名必须都存在于 CDS 枚举中，防止名字写错或上游改名；
+按产品核对变量全集。
+1. 本地展示与 CDS 枚举须双向一致，新增项和错名均会报错。
 2. 本地标注为「不支持」的变量必须确实不在 CDS 枚举中，防止误导用户放弃可用变量。
 
 用法：
@@ -110,29 +110,33 @@ def main():
         mine = _extract_api_names(product.get("variables"))
         unsupported = _extract_api_names(product.get("unsupported"))
         missing = sorted(mine - cds_enum)
+        omitted = sorted(cds_enum - mine)
         wrongly_unsupported = sorted(unsupported & cds_enum)
 
-        print("%-30s 本地 %3d 项 · CDS %3d 项 · 不支持声明 %d 项 · CDS 未收录 %3d 项"
+        print("%-30s 本地 %3d 项 · CDS %3d 项 · 不支持声明 %d 项 · 本地遗漏 %3d 项"
               % (label[:28], len(mine), len(cds_enum), len(unsupported),
-                 len(cds_enum - mine - unsupported)))
+                 len(omitted)))
         if missing:
             problems.append((label, "本地变量在 CDS 不存在", missing))
             print("    [错误] 本地变量 CDS 不存在：%s" % missing[:12])
+        if omitted:
+            problems.append((label, "本地遗漏 CDS 变量", omitted))
+            print("    [错误] 本地遗漏：%s" % omitted[:12])
         if wrongly_unsupported:
             problems.append((label, "被误标为不支持", wrongly_unsupported))
             print("    [错误] 误标为不支持（CDS 实际存在）：%s" % wrongly_unsupported[:12])
 
     print("=" * 64)
-    if not checked:
-        print("未能核对任何数据集：%s" % (network_error or "原因未知"))
+    if network_error or not checked:
+        print("数据集核对未完成，已核对 %d 项。%s" % (checked, network_error or "原因未知"))
         print("退出码 2（无法得出结论，不等于通过）")
         return 2
     if problems:
         print("发现 %d 处不一致：%s" % (len(problems), [p[1] for p in problems]))
-        print("处置：以 CDS 枚举为准更新 modules/era5_guide.py，并同步")
+        print("处置：以 CDS 枚举为准更新 modules/era5_variables.py，并同步")
         print("      research/era5_variable_enums_<日期>.json 快照")
         return 1
-    print("全部一致（已核对 %d 个数据集，变量名零错误、不支持声明零误标）" % checked)
+    print("全部一致（已核对 %d 个数据集，变量名零错误、零遗漏、不支持声明零误标）" % checked)
     return 0
 
 

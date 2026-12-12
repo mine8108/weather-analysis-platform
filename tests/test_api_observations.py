@@ -54,6 +54,30 @@ def test_import_range_charts_and_exact_word_preview(client):
     assert client.post(ROOT + "export", json={"action": "word", "token": "wrong"}).status_code == 400
 
 
+def test_era5_selected_time_levels_and_generated_pack(client):
+    from modules.era5_guide import LAND, PRESSURE, MONTHLY
+    catalog = client.get(ROOT + "era5").json()
+    assert len(catalog["times"]) == 24 and len(catalog["levels"]) == 37
+    assert catalog["products"][PRESSURE]["years"][0] == 1940
+    form = dict(product=PRESSURE, variables=["relative_humidity", "specific_cloud_ice_water_content"],
+                levels=["500", "850"], years=["1941"], months=["2"], days=["28", "29"],
+                times=["06:00", "18:00"], area=[29, 115, 28, 116])
+    result = client.post(ROOT + "era5", json=form).json()
+    assert result["count"] == 8 and result["batches"] == 1
+    archive = client.post(ROOT + "era5", json=dict(form, zip=True))
+    with ZipFile(BytesIO(archive.content)) as pack:
+        ns = {"__name__": "_era5_test"}
+        exec(compile(pack.read("era5_download.py"), "era5_download.py", "exec"), ns)
+    params, = ns["REQUESTS"]
+    assert params["year"] == ["1941"] and params["month"] == ["02"] and params["day"] == ["28"]
+    assert params["time"] == form["times"] and params["pressure_level"] == form["levels"]
+    assert ns["SHORT_NAMES"]["ciwc"] == "specific_cloud_ice_water_content"
+    for error in ({"times": ["01:30"]}, {"levels": ["999"]}, {"days": ["29"]},
+                  {"product": MONTHLY, "variables": ["2m_temperature"]},
+                  {"product": LAND, "variables": ["2m_temperature"]}):
+        assert client.post(ROOT + "era5", json={**form, **error}).status_code == 400
+
+
 def test_manual_merge_era_and_quota(client):
     data = {"kind": "manual", "append": True, "rows": [{"timestamp": "2026-01-01", "temperature": 15}]}
     for _ in range(2):

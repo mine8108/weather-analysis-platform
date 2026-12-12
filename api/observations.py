@@ -281,39 +281,65 @@ async def template(request):
 
 async def era_catalog(request):
     from modules import era5_guide as era
-    return json_response(dict(products=era.ERA5_PRODUCTS, presets=era.PRESETS, groups=era.GROUP_ORDER,
-                              scales=era.SCALES, levels=era.PRESSURE_LEVELS, years=era.available_years()))
+    products = {label: dict(meta, years=era.available_years(label),
+                            latest=era.latest_date(label).isoformat())
+                for label, meta in era.ERA5_PRODUCTS.items()}
+    return json_response(dict(products=products, presets=era.PRESETS, groups=era.GROUP_ORDER,
+                              scales=era.SCALES, levels=era.PRESSURE_LEVELS, years=era.available_years(),
+                              days=era._ALL_DAYS, times=era._ALL_HOURS))
 
 
 def _era(body):
     from modules import era5_guide as era
-    from modules.era5_script_pack import build_era5_zip
     product = body.get("product")
     require(isinstance(product, str) and product in era.ERA5_PRODUCTS, "请选择有效的 ERA5 产品。")
     meta = era.ERA5_PRODUCTS[product]
 
-    def picks(key, options):
-        values = body.get(key)
+    def picks(key, options, label, default=None):
+        values = body.get(key, default)
         require(isinstance(values, list) and 0 < len(values) <= len(options)
                 and all(isinstance(x, str) and x in options for x in values),
-                "请检查年份、月份、气压层和变量选择。")
+                f"请至少选择一项有效的{label}。")
         return list(dict.fromkeys(values))
 
-    years = picks("years", list(map(str, era.available_years())))
-    months = [int(m) for m in picks("months", list(map(str, range(1, 13))))]
-    variables = picks("variables", meta["variables"])
-    levels = picks("levels", era.PRESSURE_LEVELS) if meta["type"] == "pressure" else []
-    area = body.get("area")
-    require(isinstance(area, list) and len(area) == 4)
-    box = [number(x, -limit, limit) for x, limit in zip(area, [90, 180, 90, 180])]
-    require(box[0] >= box[2] and box[1] <= box[3], "请核对北、西、南、东边界顺序。")
-    data = era.build_payload(product, years, months, variables, levels, box)
-    require(not era.validate_payload(product, data), "ERA5 参数组合无效。")
-    count = era.estimate_field_count(product, years, months, variables, levels)
+    variables = picks("variables", meta["variables"], "变量")
+    fixed = all(meta["variables"][v]["invariant"] for v in variables)
+    by_hour = body.get("byHour", False)
+    require(isinstance(by_hour, bool) and (not by_hour or product == era.MONTHLY),
+            "仅 ERA5-Land 月均值支持按小时分别求月均。")
+    if fixed:
+        data = era.build_payload(product, [], [], variables)
+    else:
+        years = picks("years", list(map(str, era.available_years(product))), "年份")
+        months = picks("months", list(map(str, range(1, 13))), "月份")
+        levels = picks("levels", era.PRESSURE_LEVELS, "气压层") if meta["type"] == "pressure" else []
+        days = times = None
+        if meta["allow_day"]:
+            days = picks("days", era._ALL_DAYS, "日期", era._ALL_DAYS)
+        else:
+            require(not body.get("days"), "月均值无需选择日期。")
+        if meta["allow_day"] or by_hour:
+            times = picks("times", era._ALL_HOURS, "UTC 时次", era._ALL_HOURS)
+        else:
+            require(body.get("times") in (None, [], ["00:00"]), "整月平均仅接受 00:00。")
+        area = body.get("area")
+        require(isinstance(area, list) and len(area) == 4)
+        box = [number(x, -limit, limit) for x, limit in zip(area, [90, 180, 90, 180])]
+        data = era.build_payload(product, years, months, variables, levels, box,
+                                 days=days, times=times, by_hour=by_hour)
+    problems = era.validate_payload(product, data)
+    require(not problems, "。".join(problems))
+    try:
+        batches = era.request_batches(product, data)
+    except ValueError as err:
+        raise HTTPException(400, str(err)) from None
+    counts = [era.field_count(part) for part in batches]
+    require(max(counts) <= meta["field_limit"], "单批字段数超限，请缩短时段或减少变量和层次。")
     if body.get("zip"):
-        require(not era.fields_over_limit(product, count), "字段数超限，请缩短时间段或减少变量和层次。")
-        return download(build_era5_zip(data, meta["dataset"], product), "era5_download_pack.zip", "application/zip")
-    return json_response(dict(count=count, limit=meta["field_limit"], preview=era._payload_preview(data)))
+        return download(era.build_script_pack(product, data, batches), "era5_download_pack.zip", "application/zip")
+    return json_response(dict(count=sum(counts), limit=meta["field_limit"], largest=max(counts),
+                              batches=len(batches), warnings=era.plan_warnings(product, data, batches),
+                              preview=era._payload_preview(batches[0]), selection=era._payload_preview(data)))
 
 
 async def era_request(request):

@@ -10,7 +10,7 @@
 
 | 模块 | 功能 |
 |------|------|
-| **数据导入** | 支持 CSV / Excel 上传、网页手动逐条录入、Open-Meteo API 按经纬度+时间自动拉取；智能列名识别；标准模板下载；API 区含 **ERA5（CDS）变量 catalogue 与脚本包下载**（4 个产品 / 8 个变量分组 / 5 组常用预设 / 提交前字段数预警） |
+| **数据导入** | 支持 CSV / Excel 上传、网页手动逐条录入、Open-Meteo API 按经纬度+时间自动拉取；智能列名识别；标准模板下载；API 区含 **ERA5（CDS）变量 catalogue 与脚本包下载**（4 款产品全量变量 / 37 个气压层 / 9 组预设 / 按日历和字段数分批下载） |
 | **数据质控** | 内置于「数据导入」向导第 2 步，导入后默认展示质量报告：物理量范围校验（温度/气压/湿度/风速等）、相邻时次突跳检测、缺失率统计、百分制数据质量评分 |
 | **可视化分析** | 温/压/湿/风多要素综合看板、风向风速玫瑰图、要素关系散点矩阵、统计摘要；**要素分布直方图（默认含降水量，可叠加多要素对比）** |
 | **AI 读图解析** | 上传气象图（天气图 / 卫星云图 / 雷达回波 / 模式形势图），由多模态模型输出**六段式结构化解读**（图面要素 → 分布特征 → 关键数值 → 趋势演变 → 风险结论）；图片四重上限（5 张 / 原始 1.5MB / 提交 1.5MB / 合计 7.5MB）；**用量记账与配额**（服务端每用户每日配额，次数与 token 双维度，刷新页面不可绕过；默认每日 10 次 / 8 万 token，Qwen默认、Terra xhigh与Sol high可选，单次生成上限32768且受本次预留预算约束，管理员可在面板按用户调配额；失败同样计费故按尝试计数，并显示本会话累计真实消耗）；**不依赖已导入数据**；可导出 Word（含原图）与 Markdown。调用失败不做文本降级 |
@@ -79,8 +79,8 @@ weather_app/
 │   ├── test_auth_session.py    # 登录会话 9 条
 │   ├── test_codec.py           # 报文解码回归
 │   ├── test_codec_render.py    # 解码持久化与能见度展示 4 条
-│   ├── test_era5_guide.py      # ERA5 catalogue 与 payload 26 条
-│   ├── test_era5_script_pack.py # ERA5 脚本包 ZIP 与换算函数 29 条
+│   ├── test_era5_guide.py      # ERA5 目录、参数和请求分批
+│   ├── test_era5_script_pack.py # ERA5 脚本包、单位换算与 CSV 回导
 │   ├── test_dataset.py         # 数据集归一 / 版本化序列化 / 云端往返 9 条
 │   ├── test_import_merge.py    # 手动录入合并幂等 6 条
 │   ├── test_session_isolation.py # 自定义阈值跨会话隔离 2 条
@@ -121,7 +121,8 @@ weather_app/
     ├── reporter.py             # Word/CSV 报告导出
     ├── chart_reader.py         # AI 读图解析（图片校验压缩 + 读图 prompt + 页面）
     ├── ai_narrative.py         # 多模态调用 + 报告排版与 docx/md 导出
-    ├── era5_guide.py           # ERA5 变量 catalogue / payload 构建 / 规模预警 / 引导页
+    ├── era5_variables.py       # ERA5 变量分组、单位、短名、参数号及产品归属
+    ├── era5_guide.py           # ERA5 目录、时次、校验、计算及分批
     ├── era5_script_pack.py     # ERA5 脚本包六个文件与 ZIP 打包
     ├── manual.py               # 用户手册加载 / 章节解析 / 应用内渲染 / HTML 导出
     ├── weather_wall.py         # 城市天气获取与关注城市管理
@@ -176,7 +177,7 @@ python -B tests/test_data_quality.py     # 数据质控 9 条
 python -B tests/test_auth_session.py     # 登录会话 9 条
 python -B tests/test_codec.py            # 报文解码
 python -B tests/test_aqi.py              # AQI 断点表 / 分指数 / 综合指数 35 条
-python -B tests/test_era5_guide.py       # ERA5 catalogue 与 payload 26 条
+python -B tests/test_era5_guide.py       # ERA5 目录、参数和请求分批
 python -B tests/test_manual.py           # 手册结构与内容契约 25 条
 python -B tests/test_chart_reader.py     # 读图管线、编码策略与用量记账 41 条
 python -B tests/test_vision_quota.py     # 读图配额与 schema 安全契约 26 条

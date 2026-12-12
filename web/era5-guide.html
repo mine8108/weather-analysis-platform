@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>ERA5 数据下载上手手册 · 气象分析工作台</title>
+  <link rel="icon" href="../static/weather/brand-cloud.png">
+  <link rel="stylesheet" href="era5-guide.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="bar">
+      <a class="brand" href="#choose">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></svg>
+        ERA5 下载手册
+      </a>
+      <nav aria-label="手册目录">
+        <a href="#choose">选参数</a>
+        <a href="#run">运行脚本</a>
+        <a href="#results">查看结果</a>
+        <a href="#help">常见问题</a>
+      </nav>
+      <a class="download" href="era5-guide.pdf" download="ERA5数据下载上手手册.pdf">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v14m-6-6 6 6 6-6M3 17v4h18v-4"/></svg>
+        下载 PDF
+      </a>
+    </div>
+  </header>
+  <main>
+    <section id="choose" class="sheet" aria-labelledby="intro">
+      <div class="kicker"><b>01</b> 在网站选参数</div>
+      <h1 id="intro">第一次下载 ERA5 数据</h1>
+      <p class="lead">先在网站下载脚本包，再在电脑上运行脚本，从 Copernicus 气候数据中心（CDS）获取数据。下面用南昌附近的两个小时做一次练习。</p>
+      <aside class="practice">
+        <div><strong>还没配置 CDS？</strong><p>可先用实测 CSV 练习<a href="#results">导入与核对</a>。导入会切换数据集，请先保存当前工作。</p></div>
+        <a class="sample" href="era5-example.csv" download="ERA5-Land_南昌_2小时示例.csv">下载示例 CSV</a>
+      </aside>
+
+      <h2>在「数据导入」里选择「ERA5」</h2>
+      <p>数据产品选 <strong>ERA5-Land（地表小时，0.1°）</strong>，常用组合保留「手动选择」。依次展开下面四项，每项先点「清空」，只勾选表中的值，再点「完成」。</p>
+      <dl class="values">
+        <div><dt>年份</dt><dd>2024</dd></div>
+        <div><dt>月份</dt><dd>7 月</dd></div>
+        <div><dt>日期（月内）</dt><dd>01</dd></div>
+        <div><dt>时次（UTC）</dt><dd>00:00、01:00</dd></div>
+      </dl>
+      <p class="note">时次按 UTC 选择。北京时间比 UTC 快 8 小时，例如北京时间 7 月 1 日 02 时要选 UTC 6 月 30 日 18 时。</p>
+
+      <h2>清空默认变量，再选这 5 项</h2>
+      <p>点「清空已选」，在搜索框逐个输入下表短名并勾选对应变量。换下一个搜索词时，已勾选的变量会保留。最后点「仅看已选」复核。</p>
+      <table>
+        <thead><tr><th scope="col">短名</th><th scope="col">需要勾选的变量</th><th scope="col">用途</th></tr></thead>
+        <tbody>
+          <tr><td><code>t2m</code></td><td>2 m 气温</td><td>查看近地面气温</td></tr>
+          <tr><td><code>u10</code>、<code>v10</code></td><td>10 m 风的 u、v 分量，共两项</td><td>合成风速和风向</td></tr>
+          <tr><td><code>tp</code></td><td>总降水</td><td>区分累计量和小时量</td></tr>
+          <tr><td><code>swvl2</code></td><td>第 2 层土壤体积含水量</td><td>查看 7 至 28 cm 土层</td></tr>
+        </tbody>
+      </table>
+
+      <h2>填入南昌附近的经纬度范围</h2>
+      <dl class="values">
+        <div><dt>北界</dt><dd>28.8</dd></div>
+        <div><dt>西界</dt><dd>115.8</dd></div>
+        <div><dt>南界</dt><dd>28.6</dd></div>
+        <div><dt>东界</dt><dd>116.0</dd></div>
+      </dl>
+      <p>点「核对请求参数」，应显示 <strong>共 10 个字段 · 1 批</strong>，即 5 个变量各取 2 个时次。点「下载 ERA5 脚本包」，将 <code>era5_download_pack.zip</code> 解压到一个新文件夹。</p>
+      <aside class="tip"><strong>解压后先检查</strong>
+        <p>打开文件夹，确认能看到 <code>era5_download.py</code>、<code>requirements.txt</code> 和 <code>README.txt</code>。此时还没有气象数据，接下来需要用电脑运行脚本。</p>
+      </aside>
+
+      <footer><span>气象分析工作台　 /　 ERA5 数据下载上手手册</span><span>01 / 04</span></footer>
+    </section>
+
+    <section id="run" class="sheet" aria-labelledby="run-title">
+      <div class="kicker"><b>02</b> 在电脑上运行</div>
+      <h2 class="title" id="run-title">连接 CDS，开始下载</h2>
+      <p class="lead">首次使用需要安装 Python、接受产品许可并保存个人令牌。以后在同一台电脑上下载同一产品，通常可直接运行新脚本。</p>
+
+      <h3>准备 Python 和数据许可</h3>
+      <ol>
+        <li>电脑上安装 <a href="https://www.python.org/downloads/" target="_blank" rel="noreferrer">Python 3</a>，建议使用 3.12。Windows 打开命令提示符，输入 <code>python --version</code>，看到版本号即可。macOS 或 Linux 用 <code>python3 --version</code>。</li>
+        <li>登录 <a href="https://cds.climate.copernicus.eu/" target="_blank" rel="noreferrer">CDS</a>，打开本例的 <a href="https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land?tab=download" target="_blank" rel="noreferrer">ERA5-Land 下载页</a>，在表单底部手动接受使用条款。换产品时，在网站点「CDS 产品页」，进入对应的 Download 页面确认许可。</li>
+      </ol>
+
+      <h3>把令牌保存在用户主目录</h3>
+      <p>打开 <a href="https://cds.climate.copernicus.eu/how-to-api" target="_blank" rel="noreferrer">CDS API 配置页</a>，登录后复制网页提供的两行配置。将解压目录中的 <code>.cdsapirc.example</code> 复制到用户主目录，改名为 <code>.cdsapirc</code>，用纯文本编辑器写入配置。</p>
+      <pre aria-label="CDS 配置示例"><code>url: https://cds.climate.copernicus.eu/api
+key: 你的个人访问令牌</code></pre>
+      <p class="note">第二行换成自己的令牌，保留 <code>key: </code> 和冒号后的空格，不加用户编号。请勿上传配置文件、在网站填写令牌或分享含令牌的截图。</p>
+      <dl class="pairs">
+        <div><dt>Windows</dt><dd>在文件资源管理器地址栏输入 <code>%USERPROFILE%</code> 并回车。打开「文件扩展名」，确认文件名末尾没有 <code>.txt</code> 或 <code>.example</code>。</dd></div>
+        <div><dt>macOS / Linux</dt><dd>完整路径为 <code>~/.cdsapirc</code>。文件名以点开头，默认可能隐藏。</dd></div>
+      </dl>
+
+      <h3>在解压文件夹运行，以下方法选一种</h3>
+      <p><strong>Windows</strong>　双击「一键运行.bat」。也可以在文件夹地址栏输入 <code>cmd</code> 并回车，依次执行下方两行命令。</p>
+      <pre aria-label="Windows 手动运行命令"><code>python -m pip install -r requirements.txt
+python era5_download.py</code></pre>
+      <p><strong>macOS / Linux</strong>　在终端输入 <code>cd</code> 和一个空格，拖入解压文件夹并回车，再执行 <code>bash 运行.sh</code>。若手动执行上面的两行命令，将 <code>python</code> 改为 <code>python3</code>。</p>
+      <aside class="tip"><strong>提交后保持终端开启。</strong>同一账号<a href="https://forum.ecmwf.int/t/data-stores-service-protection-measures-affecting-data-downloads-and-account-access-cds-ads-ewds-ecds/15481" target="_blank" rel="noreferrer">一次运行一个脚本</a>。排队时在 CDS 的 Your Requests 查看进度，等到终端提示「已生成 CSV」再查看本例结果。</aside>
+
+      <footer><span>气象分析工作台　 /　 ERA5 数据下载上手手册</span><span>02 / 04</span></footer>
+    </section>
+
+    <section id="results" class="sheet" aria-labelledby="results-title">
+      <div class="kicker"><b>03</b> 核对下载结果</div>
+      <h2 class="title" id="results-title">找到数据，导入工作台</h2>
+      <p class="lead">脚本把结果保存在解压文件夹。要看随时间的变化，打开 CSV。要绘制空间分布，保留原始 NetCDF 网格文件。</p>
+
+      <h3>先看文件名</h3>
+      <dl class="pairs files">
+        <div><dt><code>era5_export.csv</code></dt><dd>可直接导入网站。本例有 2 行数据、9 列，第一行表头不计入数据行数。</dd></div>
+        <div><dt><code>era5_download.nc</code></dt><dd>本例的原始网格，每个时次有 3 × 3 个格点。多批次时文件名会附加编号。</dd></div>
+        <div><dt><code>era5_nc/</code></dt><dd>若 CDS 返回压缩包，脚本会保留 ZIP 并自动解压到此目录。单个 NC 文件无需解压。</dd></div>
+        <div><dt><code>README.txt</code></dt><dd>列出本次请求的变量、单位、换算和注意事项。换产品时请看新脚本包中的这份说明。</dd></div>
+      </dl>
+
+      <h3>用两行数据检查时间和数值</h3>
+      <ol>
+        <li>先保存当前工作。回到「数据导入」，如已有检查结果，先点「继续导入」。在「文件上传」中点「选择文件」，选取 <code>era5_export.csv</code><span class="web-only"> 或<a href="era5-example.csv" download="ERA5-Land_南昌_2小时示例.csv">南昌示例 CSV</a></span>。</li>
+        <li>保留「自动识别」，点「导入并检查」。在「数据检查」中确认有 2 条观测记录，对照「数据预览」核对下表。CSV 时间末尾的 Z 代表 UTC，网站自动换算成北京时间。</li>
+      </ol>
+      <table class="readings">
+        <caption>南昌附近 · 2024 年 7 月 1 日 · 数值保留两位小数</caption>
+        <thead><tr><th scope="col">CSV 时间<br>UTC</th><th scope="col">北京<br>时间</th><th scope="col">气温<br>℃</th><th scope="col">小时降水<br>mm</th><th scope="col">累计降水<br>mm</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">00:00</th><td>08:00</td><td>26.16</td><td>空值</td><td>46.77</td></tr>
+          <tr><th scope="row">01:00</th><td>09:00</td><td>26.06</td><td>7.06</td><td>7.06</td></tr>
+        </tbody>
+      </table>
+      <aside class="tip"><strong>为什么第一行小时降水是空的？</strong>
+        <p>本例质控提示「1/2 条缺失」符合预期。ERA5-Land 的 00 UTC 累计值覆盖前一天全天。缺少前一天 23 UTC 的值，无法算出最后一小时的降水，空值不能当作 0。01 UTC 开始新一轮累计。</p>
+        <p>需要逐小时降水时，选连续时次并多取前一小时。使用 <code>precipitation</code>，不要逐行相加 <code>precipitation_accumulated_mm</code>。<a href="https://confluence.ecmwf.int/spaces/CKB/pages/140385202/ERA5-Land+data+documentation" target="_blank" rel="noreferrer">查看累计规则</a></p>
+      </aside>
+      <p class="source">示例来源　Copernicus Climate Change Service (C3S)，<a href="https://doi.org/10.24381/cds.e2161bac" target="_blank" rel="noreferrer">ERA5-Land hourly data</a>，CDS，CC BY。工作台按区域有效格点计算均值、换算单位并合成风速风向。气温等数值未按面积加权。</p>
+
+      <footer><span>气象分析工作台　 /　 ERA5 数据下载上手手册</span><span>03 / 04</span></footer>
+    </section>
+
+    <section id="help" class="sheet" aria-labelledby="help-title">
+      <div class="kicker"><b>04</b> 换产品与排查问题</div>
+      <h2 class="title" id="help-title">按研究需要选数据</h2>
+      <p class="lead">先小范围试下载。修改参数后重新核对，将新脚本包解压到单独的文件夹。</p>
+
+      <table class="products">
+        <thead><tr><th scope="col">产品与许可入口</th><th scope="col">适用场景与选择方法</th></tr></thead>
+        <tbody>
+          <tr><td><a href="https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land?tab=download" target="_blank" rel="noreferrer">ERA5-Land 地表小时</a><small>60 项 · 0.1°</small></td><td>地面气温、降水、土壤温湿度。按日期和 UTC 整点选择，海洋格点通常为空。只选全球固定场时只下载网格文件。</td></tr>
+          <tr><td><a href="https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=download" target="_blank" rel="noreferrer">ERA5 再分析单层</a><small>262 项 · 0.25° / 0.5°</small></td><td>云量、海平面气压、海浪等。大气和海浪网格不同，脚本会分批取数。单层总降水对应截至该时次的前一小时。</td></tr>
+          <tr><td><a href="https://cds.climate.copernicus.eu/datasets/reanalysis-era5-pressure-levels?tab=download" target="_blank" rel="noreferrer">ERA5 气压层</a><small>16 项 · 0.25°</small></td><td>高空温度、位势和风场。另选气压层，共 37 层可选。导入后可按站号区分各层，例如 500hPa 和 850hPa。</td></tr>
+          <tr><td><a href="https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land-monthly-means?tab=download" target="_blank" rel="noreferrer">ERA5-Land 月均值</a><small>60 项 · 0.1°</small></td><td>整月平均或按 UTC 时次分别平均。整月平均的降水单位为毫米/日，乘当月天数得到月总量。每月 1 日只标记月份。</td></tr>
+        </tbody>
+      </table>
+
+      <h3>遇到问题，先对照终端提示</h3>
+      <dl class="pairs fixes">
+        <div><dt>下载按钮是灰色的</dt><dd>补全所需日期、变量、边界和层次，再点「核对请求参数」。</dd></div>
+        <div><dt>找不到 Python 或依赖</dt><dd>检查 Python 版本，确认当前目录里有 <code>requirements.txt</code>。用同一 Python 环境安装依赖和运行脚本。</dd></div>
+        <div><dt>401 或找不到配置</dt><dd>检查主目录的 <code>.cdsapirc</code> 文件名，核对网址和令牌。</dd></div>
+        <div><dt>提示许可未接受</dt><dd>用同一账号登录上表对应产品，在下载页底部接受条款。</dd></div>
+        <div><dt>403 且提示成本超限</dt><dd>减少变量、层次和时次，或缩小区域。字段数合规也可能触发成本限制。</dd></div>
+        <div><dt>422 或没有数据</dt><dd>核对产品页支持的变量与层次，换已发布的日期重试。</dd></div>
+        <div><dt>排队中或 429</dt><dd>在 Your Requests 查看进度，等待处理，避免重复提交。</dd></div>
+        <div><dt>有网格文件，没有 CSV</dt><dd>若只选了全球固定场，脚本不会生成时间序列。若终端提示「CSV 转换失败」，保留原始文件，按提示核对依赖和变量。</dd></div>
+        <div><dt>CSV 过大或过宽</dt><dd>超过 200 列时可逐份导入 <code>era5_export_part_01.csv</code> 等分列表。单个文件超过 20 MB 时可缩短时段重新生成。</dd></div>
+      </dl>
+      <footer><span>气象分析工作台　 /　 ERA5 数据下载上手手册</span><span>04 / 04</span></footer>
+    </section>
+  </main>
+</body>
+</html>

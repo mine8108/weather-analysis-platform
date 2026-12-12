@@ -119,7 +119,7 @@ WIDGET_KEYS = {
         "csv_upload", "dark_toggle", "debug_mode", "decode_btn", "dual_agg",
         "dual_left", "dual_right", "era5_e", "era5_months", "era5_n",
         "era5_preset_pick", "era5_pressure_levels", "era5_product", "era5_s",
-        "era5_w", "era5_years", "fc_days", "fc_fetch", "fc_lat", "fc_lon",
+        "era5_w", "era5_years", "era5_days", "era5_times", "era5_by_hour", "fc_days", "fc_fetch", "fc_lat", "fc_lon",
         "fc_model", "fg_o", "fg_r", "fg_y", "fr_b", "fr_o", "fr_y",
         "gen_report", "gw_b", "gw_o", "gw_r", "gw_y", "hist_fields", "ht_o",
         "ht_r", "ht_y", "hz_o", "hz_y", "invite_gen", "invite_n",

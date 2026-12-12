@@ -229,10 +229,10 @@ def test_cdsapirc_example_points_at_current_api_without_uid():
     assert ".cdsapirc" in example
 
 
-def test_requirements_lists_the_four_runtime_libraries():
+def test_requirements_lists_download_and_csv_dependencies():
     req = render_requirements()
     assert "cdsapi>=0.7.7" in req
-    for name in ("xarray", "netCDF4", "pandas"):
+    for name in ("xarray", "netCDF4", "h5netcdf", "h5py", "numpy", "pandas"):
         assert name in req, name
 
 
@@ -344,7 +344,7 @@ def test_convert_value_applies_unit_conversion():
     assert convert("surface_pressure", 100000.0) == 1000.0
     assert convert("mean_sea_level_pressure", 101325.0) == 1013.25
     assert convert("total_precipitation", 0.002) == 2.0
-    assert convert("total_cloud_cover", 0.5) == 50.0
+    assert convert("total_cloud_cover", 0.5) == 5.0  # 网站使用 0–10 十分量
     assert convert("relative_humidity", 63.0) == 63.0
     assert convert("snow_depth", 0.12) == 0.12
     assert abs(convert("geopotential", 9.80665 * 850.0) - 850.0) < 1e-9
@@ -367,6 +367,22 @@ def test_column_order_puts_import_columns_first():
     assert order == ["temperature", "snow_depth", "wind_speed",
                      "wind_direction"], order
     assert len(order) == len(set(order)), order
+
+
+def test_wide_csv_keeps_original_and_importable_column_parts():
+    import tempfile
+    from pathlib import Path
+    import pandas as pd
+
+    frame = pd.DataFrame({"timestamp": ["2024-07-01T00:00:00Z"],
+                          **{f"v{i}": [i] for i in range(266)}})
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "era5_export.csv"
+        _script_namespace()["save_csv"](frame, str(path))
+        pd.testing.assert_frame_equal(pd.read_csv(path), frame)
+        parts = [pd.read_csv(f) for f in sorted(path.parent.glob("era5_export_part_*.csv"))]
+        assert [len(part.columns) for part in parts] == [200, 68]
+        pd.testing.assert_frame_equal(parts[0].merge(parts[1], on="timestamp"), frame)
 
 
 def test_module_imports_only_the_stdlib_whitelist():

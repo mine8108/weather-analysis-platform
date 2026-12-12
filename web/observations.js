@@ -23,6 +23,7 @@ const glyphs = {
   layers: 'M2 6a10 4 0 1 0 20 0 10 4 0 1 0-20 0M2 6v12a10 4 0 0 0 20 0V6M2 12a10 4 0 0 0 20 0',
   clock: 'M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0M12 6v6l4 2',
   file: 'M5 2h10l5 5v15H5zM14 2v6h6',
+  book: 'M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14',
   down: 'M12 2v14m-6-6 6 6 6-6M3 21h18'
 };
 const icon = name => `<svg class="obs-icon" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${glyphs[name]}"/></svg>`;
@@ -242,68 +243,284 @@ function onlinePane(pane,accept) {
 
 async function eraPane(pane) {
   const catalog = await request('era5');
-  const labels = keys=>Object.fromEntries(keys.map(k=>[k,k]));
-  const chooseMany = (key,label,items,defaults)=>`<label>${label}<select name="${key}" multiple size="5" required>${items.map(n=>`<option value="${n}" ${defaults.includes(n)?'selected':''}>${n}</option>`).join('')}</select></label>`;
-  pane.innerHTML=`<form class="stack">
-    <div class="grid"><label>常用组合<select name="preset"><option value="">手动选择</option>${options(labels(Object.keys(catalog.presets)))}</select></label>
-    <label>数据产品<select name="product">${options(labels(Object.keys(catalog.products)))}</select></label></div>
-    <div data-product></div>
-    <div class="grid">${chooseMany('years','年份',catalog.years,[catalog.years.at(-1)])}
-      ${chooseMany('months','月份',Array.from({length:12},(_,i)=>i+1),[1])}
-      ${chooseMany('levels','气压层 (hPa)',catalog.levels,['500','850'])}</div>
-    <small class="muted">按住 Ctrl 或 Command 可多选年份、月份和气压层。</small>
-    <div data-vars class="grid"></div><div data-exclusions></div>
-    <div class="obs-metrics">${['北界','西界','南界','东界'].map((v,i)=>`<label>${v}<input type="number" name="area" value="${[41,115,39,118][i]}" step="any" min="-${i%2?180:90}" max="${i%2?180:90}" required></label>`).join('')}</div>
-    <div class="row"><button type="submit">核对请求参数</button><button type="button" class="primary" data-zip disabled>下载 ERA5 脚本包</button></div>
-    <div data-estimate></div>
+  const choices = list => options(Object.fromEntries(list.map(k=>[k,k])));
+  pane.innerHTML=`<form class="stack era-form">
+    <div class="grid">
+      <label>数据产品<select name="product">${choices(Object.keys(catalog.products))}</select></label>
+      <label>常用组合<select name="preset"><option value="">手动选择</option>${choices(Object.keys(catalog.presets))}</select></label>
+    </div>
+    <div data-product class="era-product"></div>
+    <div class="era-period" data-periods></div>
+    <div class="era-catalog">
+      <div class="era-tools">
+        <h2>变量选择 <span data-picked aria-live="polite"></span></h2>
+        <input type="search" data-search aria-label="搜索变量" placeholder="搜索中文名、API 名、短名或参数号">
+        <select data-group aria-label="变量分组"></select>
+        <button type="button" data-only aria-pressed="false">仅看已选</button>
+        <button type="button" data-all>全选当前</button>
+        <button type="button" data-clear>清空已选</button>
+      </div>
+      <div class="era-browser">
+        <div class="era-groups" data-groups role="group" aria-label="变量分组筛选"></div>
+        <div class="era-results" data-vars role="group" aria-label="可选变量"></div>
+      </div>
+      <div class="era-info muted"><span data-detail></span> <span data-info></span></div>
+    </div>
+    <div data-exclusions></div>
+    <div class="obs-metrics era-area">${['北界','西界','南界','东界'].map((v,i)=>`<label>${v}<input type="number" name="area" value="${[41,115,39,118][i]}" step="any" min="-${i%2?180:90}" max="${i%2?180:90}" required></label>`).join('')}</div>
+    <div class="row era-actions"><button type="submit">核对请求参数</button>
+      <button type="button" class="primary" data-zip disabled>下载 ERA5 脚本包</button>
+      <span class="era-guide-links" role="group" aria-label="ERA5 下载手册">
+        <a href="web/era5-guide.html" target="_blank" rel="noopener noreferrer" aria-label="在线阅读手册（新标签页）">${icon('book')}在线阅读手册</a>
+        <a href="web/era5-guide.pdf" download="ERA5数据下载上手手册.pdf" aria-label="下载 PDF 手册">${icon('down')}下载 PDF</a>
+      </span>
+      <span data-count class="muted" role="status"></span>
+    </div>
+    <p class="muted">解压脚本包后，在电脑上运行脚本即可从 CDS 下载数据。首次使用可跟着手册试做南昌示例。</p>
+    <div data-estimate hidden></div>
     <details><summary>如何在本地获取 ERA5 数据</summary><ol>
-      <li>登录 Copernicus CDS，在产品下载页接受数据许可。</li>
-      <li>在个人资料页生成 API Key，仅在本机按压缩包中的 .cdsapirc.example 配置凭证。将服务地址设为 https://cds.climate.copernicus.eu/api。</li>
-      <li>解压后在该目录打开终端，先执行 <code>python -m pip install -r requirements.txt</code>，再执行 <code>python era5_download.py</code>。</li>
-      <li>请求可能排队。若 CDS 提示成本超限，可分批下载。小时数据默认为 24 个整点，月份按完整月估计。</li>
-      <li>下载完成后回到文件上传页，导入脚本导出的 CSV。</li></ol></details></form>`;
-  const form=$(pane,'form'), {preset,product,levels}=form.elements;
-  const estimate=$(pane,'[data-estimate]'), zip=$(pane,'[data-zip]');
-  let checked;
-  function invalidate(){checked=null;zip.disabled=true;estimate.replaceChildren();}
-  form.oninput=invalidate;
-  function selectProduct(picks=null) {
-    invalidate();
-    const meta=catalog.products[product.value];
-    levels.disabled=levels.parentElement.hidden=meta.type!=='pressure';
-    $(pane,'[data-product]').innerHTML=`<p>${esc(meta.resolution)}　${esc(meta.coverage)}　${esc(meta.product_type?.join(', ') || meta.dataset)}　上限 ${count(meta.field_limit)} 个字段</p>
-      <p class="muted">${esc(meta.notes)}　<a target="_blank" rel="noreferrer" href="${esc(meta.url)}">打开 CDS 产品页 ↗</a></p>`;
-    $(pane,'[data-vars]').innerHTML=catalog.groups.map(group=>{
-      const members=Object.entries(meta.variables).filter(([,v])=>v.group===group);
-      if (!members.length)return '';
-      return `<fieldset><legend>${esc(group)}</legend>${members.map(([id,v],i)=>
-        `<div title="${esc(v.note)}">${check('variables',id,`${v.label} · ${v.unit}`,picks?picks.includes(id):!i)}
-        <small class="muted">${esc(id)} ${esc(catalog.scales[v.scale]||'')}</small></div>`).join('')}</fieldset>`;
-    }).join('');
-    const unsupported=Object.values(meta.unsupported||{});
-    $(pane,'[data-exclusions]').innerHTML=unsupported.length?
-      `<details><summary>本产品未提供的变量</summary>${unsupported.map(item=>`<p>${esc(item.label)} · ${esc(item.reason)} ${catalog.products[item.switch_to]?`<button type="button" data-switch="${esc(item.switch_to)}">切换产品</button>`:''}</p>`).join('')}</details>`:'';
-    all(pane,'[data-switch]').forEach(btn=>btn.onclick=()=>{product.value=btn.dataset.switch;product.onchange();});
+      <li>登录 <a href="https://cds.climate.copernicus.eu/how-to-api" target="_blank" rel="noreferrer">Copernicus CDS</a>，到所选产品的下载页手工接受许可。</li>
+      <li>将个人访问令牌写入本机用户目录的 <code>.cdsapirc</code>，格式见包内示例。无需向网站提交密钥。</li>
+      <li>解压后在该目录打开终端，先执行 <code>python -m pip install -r requirements.txt</code>，再执行 <code>python era5_download.py</code>。同一账号一次运行一个脚本，排队期间请勿重复提交。</li>
+      <li>原始网格保存在 NetCDF。时间序列 CSV 取区域内有效格点的算术平均，时间以 Z 标记 UTC，回导后显示北京时间。各气压层用不同站号区分，回导后可按站号筛选。</li>
+      <li>时次按 UTC 选择，北京时间比 UTC 快 8 小时，跨日时需相应调整日期。近期数据可能在 2–3 个月后修订。</li>
+    </ol></details></form>`;
+  const form = $(pane,'form'), {preset,product} = form.elements;
+  const periods = $(form,'[data-periods]'), results = $(form,'[data-vars]');
+  const groups = $(form,'[data-groups]'), groupSelect = $(form,'[data-group]');
+  const search = $(form,'[data-search]'), only = $(form,'[data-only]');
+  const estimate = $(form,'[data-estimate]'), zip = $(form,'[data-zip]'), summary = $(form,'[data-count]');
+  let meta, checked, variables=[], onlyPicked=false, group='', revision=0;
+  const getValues = key => all(periods,`input[name="${key}"]:checked`).map(el=>el.value);
+  const byHour = () => $(periods,'[name=average]')?.value==='hour';
+  function invalidate(){
+    revision++;
+    checked=null;
+    zip.disabled=true;
+    summary.textContent='';
+    estimate.hidden=true;
+    estimate.replaceChildren();
   }
-  product.onchange=()=>{preset.value='';selectProduct();};
+
+  // 原生复选框可在触屏和键盘上直接多选。折叠时显示当前请求的实际选择。
+  function picker(key,label,items,initial,actions=[]){
+    const selected = new Set(initial.map(String));
+    return `<details class="era-picker" data-picker="${key}">
+      <summary><span>${label}</span><strong></strong></summary>
+      <div class="era-menu">
+        <div class="row">${[['all','全选'],...actions,['none','清空']].map(([id,title])=>`<button type="button" data-set="${id}">${title}</button>`).join('')}</div>
+        <div class="era-choices">${items.map(n=>`<label class="obs-check"><input type="checkbox" name="${key}" value="${n}" ${selected.has(String(n))?'checked':''}><span>${n}${key==='months'?' 月':''}</span></label>`).join('')}</div>
+        <div class="row"><small data-choice-count></small><button type="button" data-close>完成</button></div>
+      </div></details>`;
+  }
+  function updatePeriod(){
+    const monthly = meta.type==='monthly';
+    const hours = $(periods,'[data-picker=times]');
+    hours.hidden=monthly && !byHour();
+    all(hours,'input').forEach(el=>el.disabled=hours.hidden);
+    for (const item of all(periods,'[data-picker]')){
+      const key=item.dataset.picker, selected=getValues(key);
+      const total=all(item,'input').length;
+      const full={years:'全部年份',months:'全年',days:'整月有效日期',times:'全天 24 个整点',levels:'全部 37 层'};
+      const unit={years:'年',months:'个月',days:'天',times:'个时次',levels:'层'};
+      const list=selected.map(x=>key==='months'?x+' 月':x).join('、');
+      const short=selected.length===total?full[key]:selected.length>3?`已选 ${selected.length} ${unit[key]}`:list;
+      const text=$(item,'strong');
+      text.textContent=short || '请选择';
+      text.title=list;
+      $(item,'[data-choice-count]').textContent=`已选 ${selected.length} / ${total}${key==='days'?' · 自动跳过无效日期':''}`;
+    }
+    updateUnits();
+  }
+  function timeControls(){
+    const previous=key=>getValues(key);
+    const years=previous('years').filter(y=>meta.years.includes(Number(y)));
+    const keep=(key,original)=>previous(key).length?previous(key):original;
+    periods.innerHTML=picker('years','年份',[...meta.years].reverse(),years.length?years:[meta.years.at(-2)])+
+      picker('months','月份',Array.from({length:12},(_,i)=>i+1),keep('months',[1]),[['summer','6–8 月']])+
+      (meta.allow_day?picker('days','日期（月内）',catalog.days,keep('days',catalog.days)):
+       '<label>月均方式<select name="average"><option value="month">整月平均 · 00 UTC</option><option value="hour">按 UTC 时次分别平均</option></select></label>')+
+      picker('times','时次（UTC）',catalog.times,keep('times',catalog.times),[['3','每 3 小时'],['6','每 6 小时'],['12','00 / 12']])+
+      (meta.type==='pressure'?picker('levels','气压层（hPa）',[...catalog.levels].reverse(),keep('levels',['850','500']),[['common','常用层']]):'');
+    all(periods,'details').forEach(el=>el.addEventListener('toggle',()=>{
+      if(el.open)all(periods,'details[open]').forEach(other=>{if(other!==el)other.open=false;});
+    }));
+    updatePeriod();
+  }
+  periods.onclick=event=>{
+    const button=event.target.closest('button');
+    if(!button)return;
+    const box=button.closest('details'), mode=button.dataset.set;
+    if(!mode){box.open=false;$(box,'summary').focus();return;}
+    for(const input of all(box,'input')){
+      const value=input.value;
+      input.checked=mode==='all' || (mode==='summer' && ['6','7','8'].includes(value)) ||
+        (mode==='common' && ['1000','925','850','700','500','300','200'].includes(value)) ||
+        (['3','6','12'].includes(mode) && parseInt(value,10)%Number(mode)===0);
+    }
+    invalidate();
+    updatePeriod();
+  };
+  form.addEventListener('pointerdown',event=>{
+    for(const box of all(periods,'details[open]'))if(!box.contains(event.target))box.open=false;
+  });
+  form.onkeydown=event=>{
+    if(event.key==='Escape')for(const box of all(periods,'details[open]')){box.open=false;$(box,'summary').focus();}
+    if(event.target===search && event.key==='Enter')event.preventDefault();
+  };
+
+  function unitLabel(info){
+    const daily=meta.type==='monthly' && !byHour() && info.accumulated?'/日':'';
+    const result={K2C:'℃',M2MM:'mm',PA2HPA:'hPa',GEOPOT2HEIGHT:'m',FRAC2PCT:'%',FRAC2TENTHS:'十分量'}[info.scale];
+    return info.unit+daily+(result?' → '+result+daily:'');
+  }
+  function updateUnits(){
+    for(const {info,box} of variables)if(info.accumulated)$(box,'.era-unit').textContent=unitLabel(info);
+  }
+  const describe=info=>[info.field_type,info.accumulated?'累计量':'',info.grib2?'GRIB2 存档':'',info.note,catalog.scales[info.scale]]
+    .filter((s,i,arr)=>s && arr.indexOf(s)===i).join(' · ');
+  function showDetail(input){
+    const info=meta.variables[input?.value];
+    const text=info && [info.label,'参数号 '+info.param_id,describe(info)].filter(Boolean).join(' · ');
+    const hint=meta.allow_day?'自动跳过无效日期。':'';
+    $(form,'[data-detail]').textContent=text || ($(form,'[data-info]').textContent?'':hint+'北京时间比 UTC 快 8 小时。箭头表示 CSV 的单位换算。');
+  }
+  results.onfocusin=event=>showDetail(event.target);
+  const normal=s=>s.toLowerCase().replace(/[\s_·-]+/g,'');
+  function filterVariables(reset=false){
+    const query=normal(search.value.trim());
+    const selected=variables.filter(v=>v.input.checked);
+    const totals=new Map();
+    let visible=0, unpicked=0, lastMatch;
+    for (const v of variables){
+      const match=(!onlyPicked || v.input.checked) && v.key.includes(query);
+      if(match){
+        totals.set('',(totals.get('')||0)+1);
+        totals.set(v.info.group,(totals.get(v.info.group)||0)+1);
+      }
+      v.box.hidden=!match || (group!=='' && v.info.group!==group);
+      if(!v.box.hidden){visible++;lastMatch=v.input;if(!v.input.checked)unpicked++;}
+    }
+    for (const btn of all(groups,'button')){
+      $(btn,'span').textContent=totals.get(btn.dataset.topic)||0;
+      btn.setAttribute('aria-pressed',String(btn.dataset.topic===group));
+    }
+    groupSelect.value=group;
+    only.setAttribute('aria-pressed',String(onlyPicked));
+    $(form,'[data-picked]').textContent=`已选 ${selected.length} / ${variables.length}${query||group||onlyPicked?' · 当前 '+visible:''}`;
+    $(form,'[data-all]').disabled=!unpicked;
+    $(form,'[data-clear]').disabled=!selected.length;
+    $(results,'[data-empty]').hidden=visible>0;
+    if(reset)results.scrollTop=0;
+    const hasFixed=selected.some(v=>v.info.invariant);
+    const fixedOnly=hasFixed && selected.every(v=>v.info.invariant);
+    periods.hidden=fixedOnly;
+    const area=$(form,'.era-area');
+    area.hidden=fixedOnly;
+    all(area,'input').forEach(el=>el.disabled=fixedOnly);
+    const notes=[];
+    if(hasFixed)notes.push('固定场单独下载全球 NetCDF，每项可能达数十 MB，不使用日期和区域。');
+    if(selected.some(v=>['evabs','evaow','evavt'].includes(v.info.short)))notes.push('ECMWF 已记录蒸散分量数值错配，请核对产品文档。');
+    const fields=new Set(selected.map(v=>v.info.short));
+    const windPairs=['10','100'].filter(h=>fields.has('u'+h) && fields.has('v'+h)).length;
+    if(selected.length+2*windPairs+1>200)notes.push('CSV 超过网站回导的 200 列上限。脚本会保留完整表，并另存可逐份查看的分列表。');
+    $(form,'[data-info]').textContent=notes.join(' ');
+    showDetail(visible===1?lastMatch:$(results,'.era-var:not([hidden]) input:focus'));
+  }
+
+  function setProduct(picks){
+    invalidate();
+    meta=catalog.products[product.value];
+    group=''; search.value=''; onlyPicked=false;
+    const latest=meta.type==='monthly'?meta.latest.slice(0,7):meta.latest;
+    $(form,'[data-product]').innerHTML=`<div><strong>${Object.keys(meta.variables).length} 个变量</strong>
+      <span>${esc(meta.resolution)}</span><span>${meta.start_year} 年起 · 预计可用至 ${esc(latest)}</span>
+      <span>每批最多 ${count(meta.field_limit)} 个字段</span>
+      <a target="_blank" rel="noreferrer" href="${esc(meta.url)}">CDS 产品页 ↗</a></div>
+      <p class="muted">${esc(meta.notes)} <small>${esc(meta.dataset)}</small></p>`;
+    const selected=new Set(picks || (meta.type==='pressure'?
+      ['geopotential','temperature','u_component_of_wind','v_component_of_wind']:
+      ['2m_temperature','2m_dewpoint_temperature','10m_u_component_of_wind','10m_v_component_of_wind','surface_pressure']));
+    const entries=Object.entries(meta.variables).sort(([,a],[,b])=>Number(a.invariant)-Number(b.invariant));
+    const topics=['',...catalog.groups.filter(g=>entries.some(([,v])=>v.group===g))];
+    groups.innerHTML=topics.map(g=>`<button type="button" data-topic="${esc(g)}">${esc(g||'全部变量')}<span></span></button>`).join('');
+    groupSelect.innerHTML=options(Object.fromEntries(topics.map(g=>[g,g||'全部变量'])));
+    results.innerHTML=entries.map(([id,v])=>{
+      const desc=describe(v);
+      return `<label class="obs-check era-var" title="${esc(desc||v.label)}">
+        <input type="checkbox" name="variables" value="${esc(id)}" ${selected.has(id)?'checked':''}>
+        <span><b>${esc(v.label)} <span class="era-unit">${esc(unitLabel(v))}</span></b>
+        <small>${esc(id).replaceAll('_','_<wbr>')} · <strong>${esc(v.short)}</strong>${v.nc_name && v.nc_name!==v.short?' · NetCDF '+esc(v.nc_name):''}</small>
+        ${v.invariant?'<em>全球固定场</em>':v.wave?'<em>海浪 · 0.5°</em>':''}</span>
+      </label>`;
+    }).join('')+`<p class="era-empty" data-empty hidden>没有符合条件的变量。<button type="button" data-reset>查看全部变量</button></p>`;
+    variables=all(results,'input').map(input=>{
+      const info=meta.variables[input.value];
+      const extra=input.value.startsWith('volumetric_soil_water')?'土壤湿度 土壤水分 土壤含水量':'';
+      const key=normal([info.label,input.value,info.short,info.nc_name,info.group,info.param_id,info.field_type,
+        info.accumulated?'累计量':'',extra].join('|'));
+      return {input,info,box:input.closest('label'),key};
+    });
+    $(results,'[data-reset]').onclick=()=>{search.value='';onlyPicked=false;group='';filterVariables(true);};
+    const unsupported=Object.values(meta.unsupported||{});
+    $(form,'[data-exclusions]').innerHTML=unsupported.length?
+      `<details><summary>本产品未提供的变量</summary>${unsupported.map(item=>`<p>${esc(item.label)} · ${esc(item.reason)} ${catalog.products[item.switch_to]?`<button type="button" data-switch="${esc(item.switch_to)}">切换产品</button>`:''}</p>`).join('')}</details>`:'';
+    all(form,'[data-switch]').forEach(btn=>btn.onclick=()=>{product.value=btn.dataset.switch;product.onchange();});
+    timeControls();
+    filterVariables(true);
+  }
+  product.onchange=()=>{preset.value='';setProduct();};
   preset.onchange=()=>{
     const picked=catalog.presets[preset.value];
-    if(picked)product.value=picked.product;
-    selectProduct(picked?.variables);
+    if(picked){product.value=picked.product;setProduct(picked.variables);}
   };
-  selectProduct();
+  search.oninput=()=>{group='';filterVariables(true);};
+  groupSelect.onchange=()=>{group=groupSelect.value;filterVariables(true);};
+  groups.onclick=event=>{
+    const btn=event.target.closest('button');
+    if(btn){group=btn.dataset.topic;filterVariables(true);}
+  };
+  only.onclick=()=>{onlyPicked=!onlyPicked;group='';search.value='';filterVariables(true);};
+  function editPicks(allVisible){
+    for(const v of variables)if(!allVisible||!v.box.hidden)v.input.checked=allVisible;
+    preset.value='';
+    if(!allVisible)onlyPicked=false;
+    invalidate();
+    filterVariables();
+  }
+  $(form,'[data-all]').onclick=()=>editPicks(true);
+  $(form,'[data-clear]').onclick=()=>editPicks(false);
+  form.oninput=event=>{
+    if(event.target===search || event.target===groupSelect)return;
+    invalidate();
+    if(event.target.name==='variables'){
+      preset.value='';
+      filterVariables();
+    }
+    if(periods.contains(event.target))updatePeriod();
+  };
+  setProduct();
   submit(form,async fd=>{
-    const draft = Object.fromEntries(['years','months','levels','variables','area'].map(k=>[k,fd.getAll(k)]));
+    invalidate();
+    const id=revision;
+    const draft=Object.fromEntries(['years','months','days','times','levels','variables','area'].map(k=>[k,fd.getAll(k)]));
     draft.product=product.value;
-    const previous=new URLSearchParams(fd).toString();
+    draft.byHour=byHour();
     const result=await request('era5',draft);
-    if(previous!==new URLSearchParams(new FormData(form)).toString())return;
+    if(id!==revision)return;
     checked=draft;
-    zip.disabled=result.count>result.limit;
-    estimate.innerHTML=`<p>预计 ${count(result.count)} / ${count(result.limit)} 个字段。${zip.disabled?'请减少变量、年份或层次。':''}</p>
-      <details open><summary>CDS 参数清单</summary><pre>${esc(result.preview)}</pre></details>`;
+    zip.disabled=false;
+    summary.textContent=`共 ${count(result.count)} 个字段 · ${count(result.batches)} 批${result.batches>1?' · 最大单批 '+count(result.largest)+' 个字段':''}`;
+    estimate.hidden=false;
+    estimate.innerHTML=`${result.warnings.map(line=>`<p>${esc(line)}</p>`).join('')}
+      <details><summary>CDS 参数清单${result.batches>1?'（第一批）':''}</summary><pre>${esc(result.preview)}</pre></details>
+      ${result.batches>1?`<details><summary>查看全部选择</summary><pre>${esc(result.selection)}</pre></details>`:''}`;
   });
-  action(pane,'[data-zip]',()=>save('era5',{...checked,zip:true}));
+  zip.onclick=async()=>{
+    if(!checked)return;
+    await busy(zip,()=>save('era5',{...checked,zip:true}));
+    zip.disabled=!checked;
+  };
 }
 
 function periodBar(root,onChange,allowCsv=true) {

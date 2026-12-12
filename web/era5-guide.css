@@ -1,0 +1,153 @@
+@font-face {
+  font-family: "Weather UI SC"; font-weight: 100 900; font-display: swap;
+  src: url("./fonts/noto-sans-sc-ui.woff2") format("woff2");
+}
+:root {
+  --ink: #172f4b; --muted: #48617c; --blue: #075cc9; --rule: #d8e3ef;
+  --soft: #f0f6ff; --teal: #08665c; --paper: #fff; --wash: #f0f5fb;
+  font: 16px/1.78 "Segoe UI", "Weather UI SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: var(--ink); background: var(--wash); scroll-padding-top: 86px;
+}
+* { box-sizing: border-box; }
+body, h1, h2, h3, p, dl, dd, pre, ol { margin: 0; }
+a { color: var(--blue); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+a:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; border-radius: 3px; }
+svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.toolbar { position: sticky; top: 0; z-index: 1; background: var(--paper); border-bottom: 1px solid var(--rule); }
+.bar, .bar a, nav, .sample { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.bar { margin: auto; padding: 12px 22px; justify-content: space-between; max-width: 1030px; }
+.bar a, .sample { text-decoration: none; border-radius: 8px; white-space: nowrap; }
+.brand { font-size: 17px; font-weight: 700; color: var(--ink); }
+.brand svg { color: var(--blue); width: 24px; height: 24px; }
+nav { gap: 4px; }
+nav a { color: var(--muted); font-size: 15px; padding: 7px 13px; }
+nav a:hover, nav a:focus-visible { color: var(--blue); background: var(--soft); }
+.download, .sample { font-weight: 600; font-size: 15px; padding: 7px 17px; }
+.download { color: #fff; background: var(--blue); }
+.download:hover { background: #044ca9; }
+main { width: min(900px, 100% - 44px); margin: 26px auto 65px; }
+.sheet {
+  margin-bottom: 22px; padding: clamp(24px, 5vw, 54px) clamp(28px, 6vw, 70px);
+  background: var(--paper); border: 1px solid var(--rule); border-radius: 18px;
+  box-shadow: 0 5px 18px #14355c06; overflow-wrap: anywhere;
+}
+.kicker { display: flex; align-items: center; gap: 11px; font-size: .92em; color: var(--blue); font-weight: 600; }
+.kicker b { font: 700 1.2em/1.2 "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }
+.kicker::after { content: ""; height: 1px; background: var(--rule); flex: 1; margin-left: 7px; }
+h1, h2.title { font-size: clamp(27px, 4vw, 36px); line-height: 1.38; margin: 12px 0; font-weight: 700; }
+.lead { font-size: 1.08em; color: var(--muted); line-height: 1.75; }
+h2:not(.title), h3 { font-size: 1.32em; line-height: 1.45; margin: 1.48em 0 .48em; font-weight: 650; }
+.note, .source, small { color: var(--muted); }
+.note, .source { font-size: .91em; line-height: 1.74; }
+.source { margin-top: 1.3em; }
+ol { padding-left: 1.6em; }
+li + li { margin-top: .47em; }
+li::marker { color: var(--blue); font-weight: 700; }
+code { font: .94em/1.55 Consolas, "SFMono-Regular", monospace; color: #134b87; }
+pre {
+  margin: .8em 0; background: #f1f5fa; border-left: 3px solid #548dde;
+  border-radius: 0 8px 8px 0; padding: .75em 1em; white-space: pre-wrap; line-height: 1.55;
+}
+pre code { color: var(--ink); }
+.practice, .tip { margin-top: 1.25em; padding: 1em 1.23em; border-radius: 12px; font-size: .97em; }
+.practice { display: flex; align-items: center; justify-content: space-between; gap: 14px; background: var(--soft); }
+.sample { color: var(--blue); border: 1px solid #adcaf1; background: var(--paper); }
+.sample:hover { border-color: var(--blue); }
+.tip { background: #ecf8f5; }
+.tip strong { color: var(--teal); }
+.tip p + p { margin-top: .35em; }
+.values {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; margin: .85em 0;
+  background: var(--rule); border: 1px solid var(--rule); border-radius: 10px; overflow: hidden;
+}
+.values div { padding: .65em 1em; background: var(--soft); }
+.values dt { font-size: .86em; color: var(--muted); }
+.values dd { font-size: 1.09em; font-weight: 650; font-variant-numeric: tabular-nums; }
+.pairs { margin-top: .9em; border-top: 1px solid var(--rule); }
+.pairs div { display: grid; grid-template-columns: 22% 1fr; gap: 1.15em; border-bottom: 1px solid var(--rule); padding: .68em .2em; }
+.pairs dt { font-weight: 600; }
+.pairs dd { color: #304c69; }
+.files div { grid-template-columns: 28% 1fr; }
+.fixes div { grid-template-columns: 25% 1fr; }
+table { margin: 1em 0 0; width: 100%; border-collapse: collapse; font-size: .96em; }
+th, td { padding: .64em .8em; text-align: left; border-bottom: 1px solid var(--rule); }
+thead th { background: var(--soft); color: #24486d; font-weight: 600; }
+caption { padding-bottom: .7em; color: var(--muted); font-size: .94em; text-align: left; }
+.readings :is(th,td) { text-align: center; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.readings tbody th { font-weight: 500; }
+.products td:first-child { width: 33%; }
+.products small { display: block; font-size: .92em; }
+footer { display: none; }
+
+@media screen and (max-width: 800px) {
+  :root { scroll-padding-top: 118px; }
+  .bar { flex-wrap: wrap; gap: 5px; padding: 10px 18px 6px; }
+  nav { width: 100%; order: 1; justify-content: space-between; gap: 0; }
+  nav a { font-size: 14px; padding: 9px 6px; }
+  main { width: calc(100% - 24px); margin-top: 14px; }
+  .sheet { padding: 28px 24px; border-radius: 14px; }
+  .values { grid-template-columns: 1fr 1fr; }
+  .files div { grid-template-columns: 1fr; gap: .24em; }
+}
+@media screen and (max-width: 560px) {
+  :root { font-size: 15px; background: var(--paper); }
+  .bar { padding-inline: 14px; }
+  .brand { font-size: 16px; }
+  .brand svg { width: 21px; }
+  .download { padding: 8px 12px; font-size: 14px; }
+  main { width: 100%; margin: 0; }
+  .sheet { margin: 0; padding: 24px 18px 34px; border: 0; box-shadow: none; border-radius: 0; }
+  .sheet + .sheet { border-top: 10px solid var(--wash); }
+  .lead { font-size: 1.03em; }
+  .practice { display: block; }
+  .sample { margin-top: 10px; }
+  .pairs div { grid-template-columns: 1fr; gap: .24em; }
+  #choose th:first-child { width: 22%; }
+  #choose td, .products td { text-wrap: pretty; }
+  .products td:first-child { text-wrap: balance; }
+  li code { display: inline-block; max-width: 100%; }
+  table { font-size: .91em; }
+  th, td { padding: .67em .36em; }
+  .readings :is(th,td) { padding: .7em .15em; }
+  .products td:first-child { width: 34%; }
+  .products small { margin-top: 3px; }
+  .values div { padding: .55em .85em; }
+  pre { padding: .65em .8em; font-size: .94em; }
+  h2:not(.title), h3 { font-size: 1.23em; }
+}
+@page { size: A4; margin: 0; }
+@media print {
+  :root {
+    font: 10.5pt/1.64 "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    background: white; print-color-adjust: exact; -webkit-print-color-adjust: exact;
+  }
+  .toolbar, .practice, .web-only { display: none; }
+  main { margin: 0; width: 100%; }
+  .sheet {
+    display: flex; flex-direction: column; min-height: 296.6mm; margin: 0;
+    padding: 15mm 16mm 11mm; border: 0; border-radius: 0; box-shadow: none;
+  }
+  .sheet + .sheet { break-before: page; }
+  .kicker { margin-bottom: 3mm; font-size: 10pt; }
+  h1, h2.title { margin: 0 0 2mm; font-size: 23pt; }
+  .lead { line-height: 1.65; font-size: 11pt; }
+  h2:not(.title), h3 { font-size: 14.2pt; margin: 5.5mm 0 2mm; }
+  pre { padding: 2.5mm 4mm; margin: 2.6mm 0; }
+  .note, .source { font-size: 9.5pt; }
+  .values, .pairs, table { margin-top: 3mm; }
+  .values div { padding: 2mm 4mm; }
+  .pairs div { padding: 2.4mm .8mm; }
+  .fixes div { padding: 1.95mm .8mm; }
+  .tip { margin-top: 4mm; padding: 3mm 4mm; }
+  .source { margin: 3mm 0 0; }
+  th, td { padding: 2.1mm 3.2mm; }
+  .products td { padding: 2.4mm 3mm; }
+  .products td:first-child { width: 30%; }
+  footer {
+    margin-top: auto; padding-top: 6mm; display: flex; gap: 12px; align-items: center;
+    color: var(--muted); font-size: 9pt; font-variant-numeric: tabular-nums;
+  }
+  footer::before { content: ""; height: 1px; flex: 1; background: var(--rule); }
+  footer span:first-child { order: -1; }
+}

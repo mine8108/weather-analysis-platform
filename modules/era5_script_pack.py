@@ -1,4 +1,4 @@
-"""ERA5 脚本包交付：把合法请求体渲染成可离线运行的六文件 ZIP。
+"""ERA5 脚本包交付：把合法请求体渲染成可在本机运行的六文件 ZIP。
 
 设计依据：`docs/superpowers/specs/2026-09-13-chart-reader-and-era5-delivery-design.md`
 第 5.4.2 / 5.4.3 节与附录 A（对 Copernicus CDS API 的在线实测结论）。
@@ -114,7 +114,7 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
         python era5_download.py
 
     凭证只从本机 ~/.cdsapirc 读取，本脚本不接受任何命令行密钥参数。
-    请求参数已烘焙在下方 PARAMS 中，与网站上生成的请求完全一致，无需手工编辑。
+    PARAMS 记录页面选择，REQUESTS 是按有效日期和字段上限拆分的实际请求。
     """
 
     import math
@@ -124,6 +124,12 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
     PARAMS = @@PARAMS@@
 
     DATASET = @@DATASET@@
+    REQUESTS = @@REQUESTS@@
+    SHORT_NAMES = @@SHORT_NAMES@@
+    PARAM_IDS = @@PARAM_IDS@@
+    INVARIANTS = @@INVARIANTS@@
+    CATEGORIES = @@CATEGORIES@@
+    DIRECTION_FIELDS = @@DIRECTION_FIELDS@@
     CDS_API_URL = "https://cds.climate.copernicus.eu/api"
     DATASET_PAGE = "https://cds.climate.copernicus.eu/datasets/" + DATASET
     CDS_RC_PATH = os.path.join(os.path.expanduser("~"), ".cdsapirc")
@@ -195,12 +201,15 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
         "mean_sea_level_pressure": "PA2HPA",
         "total_precipitation": "M2MM",
         "potential_evaporation": "M2MM",
-        "total_cloud_cover": "FRAC2PCT",
-        "cloud_cover": "FRAC2PCT",
+        "total_cloud_cover": "FRAC2TENTHS",
+        "cloud_cover": "FRAC2TENTHS",
         "geopotential": "GEOPOT2HEIGHT",
     }
 
+    SCALE_BY_VARIABLE.update(@@SCALES@@)
+
     WIND_PAIRS = (
+        ("100m_u_component_of_wind", "100m_v_component_of_wind"),
         ("10m_u_component_of_wind", "10m_v_component_of_wind"),
         ("u_component_of_wind", "v_component_of_wind"),
     )
@@ -228,6 +237,8 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
             return m_to_mm(value)
         if scale == "PA2HPA":
             return pa_to_hpa(value)
+        if scale == "FRAC2TENTHS":
+            return value * 10.0
         if scale == "FRAC2PCT":
             return frac_to_pct(value)
         if scale == "GEOPOT2HEIGHT":
@@ -236,11 +247,10 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
 
 
     def column_order(variables):
-        """变量名列表 → CSV 列顺序；u/v 分量合成 wind_speed 与 wind_direction。"""
-        components = [item for pair in WIND_PAIRS for item in pair]
+        """列出平台匹配的优先列。原风分量另附在数据列末尾。"""
         names = []
         for variable in variables:
-            if variable in components:
+            if any(variable in pair and all(x in variables for x in pair) for pair in WIND_PAIRS):
                 continue
             column = csv_column_name(variable)
             if column not in names:
@@ -248,10 +258,10 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
         present = set(variables)
         for u_name, v_name in WIND_PAIRS:
             if u_name in present and v_name in present:
-                for extra in ("wind_speed", "wind_direction"):
+                suffix = "_100m" if u_name.startswith("100m_") else ""
+                for extra in ("wind_speed" + suffix, "wind_direction" + suffix):
                     if extra not in names:
                         names.append(extra)
-                break
 
         def sort_key(name):
             if name in PREFERRED_COLUMNS:
@@ -307,12 +317,18 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
                 "（Number of API queued requests for this dataset is temporarily "
                 "limited）。请等待已有请求完成，或减少请求规模后稍后重试。"
             )
-        if "401" in low or "unauthorized" in low or "invalid key" in low:
+        if "401" in low or "unauthorized" in low or "invalid key" in low or "invalid token" in low:
             return "auth", (
                 "凭证无效或缺失。请检查 %s 中的 url 与 key"
                 "（新版 API 没有 uid 字段）。" % CDS_RC_PATH
             )
-        return "other", "未分类的错误，请把下面的原文反馈给站点维护者。"
+        if "429" in low:
+            return "rate_limit", "CDS 请求频率受限。请在 Your Requests 检查已有任务，稍后再试。"
+        if "timeout" in low or "connection" in low or "ssl" in low:
+            return "network", "无法连接 CDS。请检查网络与证书后重试。"
+        if "no data" in low or "no matching" in low or "400" in low:
+            return "no_data", "请核对所选日期、时次、区域和变量是否已在 CDS 发布。"
+        return "other", "下载或解包失败，已完成的文件保留在脚本目录。"
 
 
     def check_config():
@@ -340,192 +356,309 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
         return os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
 
 
-    def download(target):
-        """调用 CDS 客户端下载；cdsapi 延迟导入，保证加载脚本时零副作用。"""
-        available, hint = check_config()
-        if not available:
-            raise RuntimeError(hint)
-        import cdsapi
-
-        client = cdsapi.Client(progress=True)
-        return client.retrieve(DATASET, PARAMS, target)
+    def download(client, params, target):
+        """下载完成且文件头通过检查后再替换原文件。"""
+        partial = target + ".part"
+        client.retrieve(DATASET, params, partial)
+        if zipfile.is_zipfile(partial):
+            target = os.path.splitext(target)[0] + ".zip"
+        else:
+            with open(partial, "rb") as stream:
+                if not stream.read(8).startswith((b"\\x89HDF", b"CDF")):
+                    raise RuntimeError("CDS 返回内容不是 NetCDF 或 ZIP，请查看 CDS 任务结果。")
+        os.replace(partial, target)
+        return target
 
 
     def safe_extract(archive, out_dir):
-        """解包 ZIP，拒绝绝对路径与 ../ 穿越（Zip Slip）。"""
-        root = os.path.abspath(out_dir)
-        for member in archive.namelist():
-            name = member.replace("\\\\", "/")
-            if name.startswith("/") or ".." in name.split("/"):
-                raise RuntimeError("压缩包内含不安全路径：%s" % member)
-            archive.extract(member, out_dir)
-        return root
+        """仅解包本批次 NetCDF 文件，不扫描目录中的旧文件。"""
+        root = os.path.realpath(out_dir)
+        paths = []
+        for item in archive.infolist():
+            name = item.filename.replace("\\\\", "/")
+            if name.startswith("/") or ":" in name or ".." in name.split("/"):
+                raise RuntimeError("压缩包内含不安全路径")
+            if item.is_dir() or not name.lower().endswith((".nc", ".nc4", ".netcdf")):
+                continue
+            path = os.path.realpath(os.path.join(root, name))
+            if os.path.commonpath([root, path]) != root:
+                raise RuntimeError("压缩包路径超出目标目录")
+            paths.append(archive.extract(item, root))
+        if not paths:
+            raise RuntimeError("ZIP 中没有找到 NetCDF 数据文件")
+        return paths
 
 
     def unpack_if_zip(path):
-        """多变量或多文件请求可能返回 ZIP；解包出全部 .nc 并返回文件清单。"""
         if not zipfile.is_zipfile(path):
             return [path]
-        out_dir = os.path.join(script_dir(), "era5_nc")
-        os.makedirs(out_dir, exist_ok=True)
+        folder = os.path.join(script_dir(), "era5_nc", os.path.splitext(os.path.basename(path))[0])
         with zipfile.ZipFile(path) as archive:
-            safe_extract(archive, out_dir)
-        names = sorted(
-            os.path.join(out_dir, name)
-            for name in os.listdir(out_dir) if name.endswith(".nc")
-        )
-        print("下载结果是 ZIP，已解包 %d 个 netCDF 文件到 %s" % (len(names), out_dir))
-        return names
+            paths = safe_extract(archive, folder)
+        print("已解包 %d 个 NetCDF 文件。" % len(paths))
+        return paths
 
 
-    # =====================================================================
-    # NetCDF → CSV
-    # =====================================================================
+    def open_netcdf(path):
+        """Windows 下 netCDF-C 对部分中文路径报错，HDF5 文件直接交给 h5netcdf。"""
+        import xarray as xr
+
+        with open(path, "rb") as stream:
+            hdf = stream.read(4) == b"\\x89HDF"
+        if hdf:
+            return xr.open_dataset(path, engine="h5netcdf")
+        return xr.open_dataset(path, engine="netcdf4")
+
 
     def time_dim_name(dataset):
-        """兼容新版 netCDF 的 valid_time 与旧版的 time 时间维。"""
-        for candidate in ("time", "valid_time"):
+        for candidate in ("valid_time", "time"):
             if candidate in dataset.dims:
                 return candidate
-        raise KeyError("netCDF 中既没有 time 维也没有 valid_time 维")
+        raise KeyError("NetCDF 中缺少 valid_time 或 time 维")
 
 
     def merge_expver(dataset):
-        """ERA5T 与最终产品并存：沿 expver 维合并（最终产品优先，其后回填）。"""
+        """优先最终再分析（1 或 0001），用 ERA5T 填补缺测。"""
         if "expver" not in dataset.dims:
-            if "expver" in dataset.variables:
-                return dataset.drop_vars("expver", errors="ignore")
-            return dataset
-        if dataset.sizes.get("expver", 1) <= 1:
-            return dataset.isel(expver=0).drop_vars("expver", errors="ignore")
-        labels = [str(value) for value in dataset["expver"].values.ravel().tolist()]
-        order = sorted(range(len(labels)), key=lambda i: (labels[i] != "0001", i))
+            return dataset.drop_vars("expver", errors="ignore")
+        labels = [str(x).strip().lstrip("0") for x in dataset["expver"].values]
         merged = None
-        for index in order:
-            part = dataset.isel(expver=index).drop_vars("expver", errors="ignore")
+        for i in sorted(range(len(labels)), key=lambda i: labels[i] != "1"):
+            part = dataset.isel(expver=i, drop=True)
             merged = part if merged is None else merged.combine_first(part)
         return merged
 
 
-    def reduce_to_series(dataset, variable):
-        """取变量并沿空间维（及气压层）求平均，得到只含时间维的一维序列。
+    def variable_name(key, data):
+        """优先匹配请求中的 API 名和参数编号，兼容 CDS 短名及旧版 NetCDF。"""
+        if key in PARAMS["variable"]:
+            return key
+        param = str(data.attrs.get("GRIB_paramId", ""))
+        short = data.attrs.get("GRIB_shortName", key)
+        if param in PARAM_IDS:
+            return PARAM_IDS[param]
+        return SHORT_NAMES.get(key, SHORT_NAMES.get(short, key))
 
-        请求带区域时一个时次会有多个格点，这里取区域平均；
-        如需单点原值，请把区域收缩到单个格点后重新生成脚本。
-        """
-        data = dataset[variable]
-        spatial = [name for name in ("latitude", "longitude", "lat", "lon")
-                   if name in data.dims]
-        if spatial:
-            data = data.mean(dim=spatial, skipna=True)
-        extra = [name for name in data.dims if name != "time"]
-        if extra:
-            data = data.mean(dim=extra, skipna=True)
-        return data
+
+    def reduce_to_series(data, variable):
+        """仅对经纬度求格点平均，保留垂直层次。分类变量取最常见的有效代码。"""
+        import numpy as np
+        import xarray as xr
+
+        spatial = [d for d in ("latitude", "longitude", "lat", "lon") if d in data.dims]
+        for dim in set(data.dims) - set(spatial) - {"time", "pressure_level_hpa"}:
+            if data.sizes[dim] != 1:
+                raise ValueError(f"{variable} 含未识别的维度 {dim}，请查看原始文件。")
+            data = data.isel({dim: 0}, drop=True)
+        if not spatial:
+            return data
+        if variable in CATEGORIES:
+            def most_frequent(values):
+                valid = values[np.isfinite(values)]
+                if not valid.size:
+                    return np.nan
+                codes, counts = np.unique(valid, return_counts=True)
+                return float(codes[counts.argmax()])
+            return xr.apply_ufunc(most_frequent, data, input_core_dims=[spatial],
+                                  vectorize=True, output_dtypes=[float])
+        if variable in DIRECTION_FIELDS:
+            radians = np.deg2rad(data)
+            angle = np.arctan2(np.sin(radians).mean(dim=spatial, skipna=True),
+                               np.cos(radians).mean(dim=spatial, skipna=True))
+            return np.rad2deg(angle) % 360
+        return data.mean(dim=spatial, skipna=True, dtype="float64")
 
 
     def dataset_frame(dataset):
-        """单个 netCDF 数据集 → 宽表 DataFrame（timestamp 列为 ISO 字符串）。"""
+        """将每个变量化为时间和气压层索引的序列。按坐标对齐，不跨层求平均。"""
         import pandas as pd
 
         dataset = merge_expver(dataset)
         time_name = time_dim_name(dataset)
         if time_name != "time":
             dataset = dataset.rename({time_name: "time"})
-
-        series = {}
-        for variable in dataset.data_vars:
-            value = reduce_to_series(dataset, variable)
-            if "time" in value.dims:
-                series[variable] = value
-        if not series:
-            raise RuntimeError("该 netCDF 中没有带时间维的变量")
-
-        frame = pd.DataFrame(
-            {name: value.to_pandas() for name, value in series.items()})
-        components = [item for pair in WIND_PAIRS for item in pair]
-        out = pd.DataFrame(index=frame.index)
-        for name in frame.columns:
-            if name in components:
-                continue
-            out[csv_column_name(name)] = [
-                convert_value(name, value) for value in frame[name].tolist()]
-        for u_name, v_name in WIND_PAIRS:
-            if u_name in frame.columns and v_name in frame.columns:
-                pairs = [
-                    uv_to_speed_dir(u, v)
-                    for u, v in zip(frame[u_name].tolist(), frame[v_name].tolist())
-                ]
-                out["wind_speed"] = [item[0] for item in pairs]
-                out["wind_direction"] = [item[1] for item in pairs]
+        if DATASET == "reanalysis-era5-land-monthly-means":
+            # 分时月均的分析场、GRIB1 和 GRIB2 预报场可能分别标在月初、2 日和月末。
+            # 仅对齐月均标签，原始文件的有效时间不变。
+            raw = pd.DatetimeIndex(dataset["time"].values)
+            labels = raw.to_period("M").to_timestamp() + pd.to_timedelta(raw.hour, unit="h")
+            if labels.has_duplicates:
+                raise ValueError("同一文件含重复的月份和时次，请检查原始 NetCDF。")
+            dataset = dataset.assign_coords(time=labels)
+        for level in ("pressure_level", "level", "isobaricInhPa"):
+            if level in dataset.dims:
+                dataset = dataset.rename({level: "pressure_level_hpa"})
                 break
-        out.insert(0, "timestamp",
-                   [format_timestamp(value) for value in frame.index])
-        ordered = [name for name in column_order(list(frame.columns))
-                   if name in out.columns]
-        return out[["timestamp"] + ordered]
+        if "pressure_level" in PARAMS and "pressure_level_hpa" not in dataset.dims:
+            levels = PARAMS["pressure_level"]
+            if len(levels) != 1:
+                raise ValueError("多层资料缺少气压层坐标，请检查原始 NetCDF。")
+            dataset = dataset.expand_dims(pressure_level_hpa=[int(levels[0])])
+        series = {}
+        for key, data in dataset.data_vars.items():
+            name = variable_name(key, data)
+            if name not in PARAMS["variable"] or "time" not in data.dims:
+                continue
+            reduced = reduce_to_series(data, name)
+            dims = ["time"] + (["pressure_level_hpa"] if "pressure_level_hpa" in reduced.dims else [])
+            series[name] = reduced.transpose(*dims).to_series()
+        if not series:
+            raise RuntimeError("未能匹配已请求的变量，文件含 " + ", ".join(dataset.data_vars))
+        return pd.DataFrame(series)
+
+
+    def convert_frame(frame):
+        """字段合并后再处理成对风分量和跨月累计量，保留原始风分量。"""
+        import numpy as np
+        import pandas as pd
+
+        result = {}
+        for name in frame.columns:
+            column = csv_column_name(name)
+            values = convert_value(name, frame[name])
+            if name == "total_precipitation" and DATASET == "reanalysis-era5-land":
+                # 01 UTC 为当天首小时，00 UTC 为上一日 24 小时累计；缺前一小时不猜测。
+                result["precipitation_accumulated_mm"] = values
+                consecutive = frame.index.to_series().diff() == pd.Timedelta(hours=1)
+                values = values.diff().where(consecutive).mask(frame.index.hour == 1, values)
+                if values.isna().all():
+                    continue
+            elif name == "total_precipitation" and DATASET == "reanalysis-era5-land-monthly-means":
+                column = ("precipitation_mm_per_day" if PARAMS["product_type"] == ["monthly_averaged_reanalysis"]
+                          else "precipitation_accumulated_mm")
+            result[column] = values
+        for u_name, v_name in WIND_PAIRS:
+            if u_name in frame and v_name in frame:
+                u, v = frame[u_name], frame[v_name]
+                suffix = "_100m" if u_name.startswith("100m_") else ""
+                speed = np.hypot(u, v)
+                result["wind_speed" + suffix] = speed
+                result["wind_direction" + suffix] = ((270 - np.degrees(np.arctan2(v, u))) % 360).where(speed > 0)
+        out = pd.DataFrame(result, index=frame.index)
+        ordered = [c for c in column_order(frame.columns) if c in out]
+        out = out[ordered + [c for c in out if c not in ordered]].reset_index()
+        out = out.rename(columns={"time": "timestamp"})
+        out["timestamp"] = out["timestamp"].dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if "pressure_level_hpa" in out:
+            out["pressure_level_hpa"] = out["pressure_level_hpa"].astype(int)
+            out.insert(1, "station_id", out["pressure_level_hpa"].astype(str) + "hPa")
+        return out
+
+
+    def save_csv(out, csv_path):
+        """保留完整表。超过网站回导列数时，另存带相同时间轴的分列表。"""
+        def write(frame, path):
+            frame.to_csv(path + ".part", index=False, encoding="utf-8-sig")
+            os.replace(path + ".part", path)
+
+        write(out, csv_path)
+        if len(out.columns) <= 200:
+            return
+        keys = [c for c in ("timestamp", "station_id", "pressure_level_hpa") if c in out]
+        fields = [c for c in out if c not in keys]
+        width = 200 - len(keys)
+        stem = os.path.splitext(csv_path)[0]
+        for i, start in enumerate(range(0, len(fields), width), start=1):
+            write(out[keys + fields[start:start + width]], f"{stem}_part_{i:02d}.csv")
+        print("完整 CSV 超过 200 列，另存了 %d 份分列表供逐份回导。文件大小、行数和单元格限制仍适用。"
+              % math.ceil(len(fields) / width))
 
 
     def export_csv(paths, csv_path):
-        """把下载到的 netCDF 转成「数据导入」Tab 可识别的宽表 CSV，返回行数。"""
+        """按时次和层次合并本次的所有分卷，检查每个选择的变量。"""
         import pandas as pd
-        import xarray as xr
 
         frames = []
         for path in paths:
-            with xr.open_dataset(path) as dataset:
+            with open_netcdf(path) as dataset:
                 frames.append(dataset_frame(dataset))
         if not frames:
-            raise RuntimeError("没有可转换的 netCDF 文件")
-        frame = pd.concat(frames, axis=0)
-        frame = frame[~frame.index.duplicated(keep="last")].sort_index()
-        frame = frame.reset_index(drop=True)
-        frame.to_csv(csv_path, index=False, encoding="utf-8-sig")
-        return len(frame)
+            raise RuntimeError("没有可转换的 NetCDF 文件")
+        frame = pd.concat(frames, axis=0, sort=False)
+        frame = frame.groupby(level=list(range(frame.index.nlevels)), sort=True).first()
+        missing = set(PARAMS["variable"]) - set(INVARIANTS) - set(frame.columns)
+        if missing:
+            raise RuntimeError("CDS 返回的文件缺少变量 " + ", ".join(sorted(missing))
+                               + "。请核对产品可用时段，必要时单独请求缺失的变量。")
+        if DATASET == "reanalysis-era5-land-monthly-means":
+            requested = {(int(y), int(m), int(t[:2])) for y in PARAMS["year"]
+                         for m in PARAMS["month"] for t in PARAMS["time"]}
+            if {(v.year, v.month, v.hour) for v in frame.index} != requested:
+                raise RuntimeError("返回的月均数据与所选月份或 UTC 时次不符，请核对原始文件。")
+        if "pressure_level" in PARAMS:
+            levels = set(map(int, frame.index.get_level_values("pressure_level_hpa")))
+            if levels != set(map(int, PARAMS["pressure_level"])):
+                raise RuntimeError("返回的气压层与选择不符，请检查 NetCDF。")
+        if frame.empty:
+            raise RuntimeError("CDS 未返回任何时次。")
+        # 大请求被拆成多批，不能仅凭全局变量名存在就认定每一批都齐全。
+        expected, received = {}, {}
+        for part in REQUESTS:
+            rows = math.prod(len(part[k]) if isinstance(part.get(k), list) else 1
+                             for k in ("year", "month", "day", "time", "pressure_level"))
+            for name in part["variable"]:
+                expected[name] = expected.get(name, 0) + rows
+        for piece in frames:
+            for name in piece:
+                received[name] = received.get(name, 0) + len(piece)
+        for name, actual in received.items():
+            if actual != expected[name]:
+                print(f"[提示] {name} 预计 {expected[name]} 条时次与层次组合，实际 {actual} 条，请检查原始网格。")
+        empty = [k for k in frame if frame[k].isna().all()]
+        if empty:
+            print("[提示] 以下变量在所选区域全部缺测，请核对海陆范围及时间：" + ", ".join(empty))
+        out = convert_frame(frame)
+        save_csv(out, csv_path)
+        return len(out)
 
-
-    # =====================================================================
-    # 主流程
-    # =====================================================================
 
     def main():
-        print("=" * 64)
-        print("ERA5 数据下载")
-        print("数据集：%s" % DATASET)
-        print("数据集下载页：%s" % DATASET_PAGE)
-        print("变量：%s" % ", ".join(PARAMS.get("variable", [])))
-        print("范围：%s" % (PARAMS.get("area") or "整幅（未限定区域）"))
-        print("格式：%s / %s"
-              % (PARAMS.get("data_format"), PARAMS.get("download_format")))
-        print("=" * 64)
-
+        print("ERA5 数据下载 · " + DATASET)
+        print("数据集下载页：" + DATASET_PAGE)
+        print("变量：" + ", ".join(PARAMS["variable"]))
+        print("区域 [北, 西, 南, 东]：", PARAMS.get("area", "全球"))
         available, hint = check_config()
         if not available:
             print(hint)
             return 2
-
-        target = os.path.join(script_dir(), "era5_download.nc")
-        print("正在提交请求。状态从 queued 变为 running 可能需要数十分钟到数小时；")
-        print("终端可以关闭，请求 ID 会打印在下方，之后可凭它在 CDS 网页取回结果。")
+        print("共 %d 批。CDS 可能排队，请保持终端开启。" % len(REQUESTS))
+        if PARAMS.get("product_type") == ["monthly_averaged_reanalysis"] and any(
+                r.get("product_type") == ["monthly_averaged_reanalysis_by_hour_of_day"] for r in REQUESTS):
+            print("根据 ECMWF 说明，2022-09 至 2024-02 受影响的累计场使用 00 UTC 分时月均。")
+        files = []
         try:
-            download(target)
+            import cdsapi
+            client = cdsapi.Client(progress=True)
+            for i, part in enumerate(REQUESTS, start=1):
+                suffix = "_%03d" % i if len(REQUESTS) > 1 else ""
+                target = os.path.join(script_dir(), "era5_download" + suffix + ".nc")
+                print("[%d/%d] 正在提交 %d 个变量…" % (i, len(REQUESTS), len(part["variable"])), flush=True)
+                saved = download(client, part, target)
+                paths = unpack_if_zip(saved)
+                print("已保存 %s（%d 字节）" % (saved, os.path.getsize(saved)))
+                if set(part["variable"]).issubset(INVARIANTS):
+                    print("固定场已保存为全球 NetCDF，不导出时间序列。")
+                else:
+                    files.extend(paths)
+        except ImportError as exc:
+            print("缺少依赖 %s，请执行 python -m pip install -r requirements.txt" % exc.name)
+            return 1
         except Exception as exc:
             kind, hint = classify_error(str(exc))
-            print("[错误 %s] %s" % (kind, exc))
-            print(hint)
+            print("[错误 %s] %s" % (kind, hint))
+            if kind == "other":
+                print("请检查 CDS 任务记录。异常类型：" + type(exc).__name__)
             return 1
-
-        files = unpack_if_zip(target)
-        csv_path = os.path.join(script_dir(), "era5_export.csv")
-        try:
-            rows = export_csv(files, csv_path)
-        except Exception as exc:
-            print("[警告] 自动转换 CSV 失败：%s" % exc)
-            print("请确认已执行 python -m pip install -r requirements.txt 。")
-            print("netCDF 文件仍在：%s" % files)
-            return 3
-        print("已生成 CSV：%s（%d 行）" % (csv_path, rows))
-        print("把该 CSV 拖回气象网站的「数据导入」Tab 即可继续分析。")
+        if files:
+            csv_path = os.path.join(script_dir(), "era5_export.csv")
+            try:
+                rows = export_csv(files, csv_path)
+            except Exception as exc:
+                print("[警告] CSV 转换失败：%s" % exc)
+                print("原始 NetCDF 已保留。请核对依赖及文件内容。")
+                return 3
+            print("已生成 CSV：%s（%d 行，时间为 UTC）" % (csv_path, rows))
+            print("CSV 时间使用 UTC，回导网站后显示北京时间。")
         return 0
 
 
@@ -534,15 +667,36 @@ _SCRIPT_TEMPLATE = textwrap.dedent('''\
     ''')
 
 
-def render_script(payload, dataset):
-    """渲染 `era5_download.py` 源码（不含任何下载副作用，可安全 exec）。"""
+def render_script(payload, dataset, *, batches=None, variables=None):
+    """将所选字段的短名、参数编号和各批真实参数嵌入独立脚本。"""
     clean = _clean_payload(payload)
+    variables = variables or {}
+    parts = batches or [clean]
+    # 常用短名也兼容未传入目录的独立调用。
+    aliases = {"t2m": "2m_temperature", "d2m": "2m_dewpoint_temperature",
+               "u10": "10m_u_component_of_wind", "v10": "10m_v_component_of_wind",
+               "tp": "total_precipitation", "sp": "surface_pressure", "msl": "mean_sea_level_pressure",
+               "tcc": "total_cloud_cover", "t": "temperature", "z": "geopotential",
+               "r": "relative_humidity", "u": "u_component_of_wind", "v": "v_component_of_wind"}
+    aliases.update({v["short"]: name for name, v in variables.items()})
+    aliases.update({v["nc_name"]: name for name, v in variables.items() if v.get("nc_name")})
+    for old, current in (("2t", "t2m"), ("2d", "d2m"), ("10u", "u10"), ("10v", "v10"),
+                         ("100u", "u100"), ("100v", "v100"), ("ci", "siconc"), ("10fg", "fg10")):
+        if current in aliases:
+            aliases[old] = aliases[current]
+    tokens = {
+        "PARAMS": _py_literal(clean), "DATASET": _py_literal(dataset),
+        "REQUESTS": "[PARAMS]" if parts == [clean] else "[\n    " + ",\n    ".join(map(repr, parts)) + "\n]",
+        "SHORT_NAMES": _py_literal(aliases),
+        "PARAM_IDS": _py_literal({str(v["param_id"]): n for n, v in variables.items()}),
+        "INVARIANTS": _py_literal([n for n, v in variables.items() if v["invariant"]]),
+        "CATEGORIES": _py_literal([n for n, v in variables.items() if v["unit"] == "代码"]),
+        "DIRECTION_FIELDS": _py_literal([n for n, v in variables.items() if v["unit"] == "°"]),
+        "SCALES": _py_literal({n: v["scale"] for n, v in variables.items() if v["scale"]}),
+    }
     source = _SCRIPT_TEMPLATE
-    for token, value in (("@@PARAMS@@", _py_literal(clean)),
-                         ("@@DATASET@@", json.dumps(dataset, ensure_ascii=False))):
-        if token not in source:
-            raise ValueError("模板缺少占位符 %s" % token)
-        source = source.replace(token, value)
+    for key, value in tokens.items():
+        source = source.replace("@@" + key + "@@", value)
     return source
 
 
@@ -551,118 +705,117 @@ def render_script(payload, dataset):
 # --------------------------------------------------------------------------
 
 def _payload_lines(payload):
-    """请求摘要，供 README 与用户核对 CDS 表单。"""
-    variables = payload.get("variable") or []
-    years = payload.get("year") or []
-    months = payload.get("month") or []
-    days = payload.get("day")
-    times = payload.get("time") or []
-    lines = [
-        "  变量（%d 个）：%s" % (len(variables), ", ".join(variables)),
-        "  年：%s" % ", ".join(years),
-        "  月：%s" % ", ".join(months),
-        "  日：%s" % ("全部" if days is None else "%d 天" % len(days)),
-        "  时次：%s" % ("全部" if not times else ", ".join(times)),
-        "  区域 [北, 西, 南, 东]：%s" % (payload.get("area") or "未限定（整幅）"),
-        "  格式：data_format=%s，download_format=%s"
-        % (payload.get("data_format"), payload.get("download_format")),
-    ]
-    if payload.get("pressure_level"):
-        lines.insert(4, "  气压层：%s" % ", ".join(payload["pressure_level"]))
+    """请求摘要同时适用于时变和固定场。"""
+    labels = {"variable": "变量", "product_type": "平均方式或资料类型", "year": "年", "month": "月",
+              "day": "月内日期", "time": "UTC 时次", "pressure_level": "气压层（hPa）",
+              "area": "区域 [北, 西, 南, 东]", "data_format": "数据格式", "download_format": "打包方式"}
+    lines = []
+    for key, label in labels.items():
+        if key in payload:
+            value = payload[key]
+            text = ", ".join(map(str, value)) if isinstance(value, list) else str(value)
+            lines.append(f"  {label}　{text}")
     return lines
 
 
-def render_readme(payload, dataset, product_label):
-    """渲染 `README.txt`：以手动打开终端为主路径。"""
+def render_readme(payload, dataset, product_label, *, batches=None, variables=None):
+    """生成与本次请求一致的本地运行和资料解释说明。"""
     clean = _clean_payload(payload)
+    variables = variables or {}
     page = "https://cds.climate.copernicus.eu/datasets/" + dataset
     lines = [
         "=" * 68,
         "ERA5 数据下载脚本包",
-        "生成时间：%s" % datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "数据集：%s" % dataset,
-        "产品：%s" % product_label,
-        "=" * 68,
-        "",
-        "【怎么用】主路径是手动打开终端敲三条命令，不需要双击任何脚本。",
-        "",
-        "第 0 步（最容易失败，务必先做）：在本数据集下载页手工接受许可",
-        "  1. 登录 https://cds.climate.copernicus.eu/",
-        "  2. 打开该数据集下载页：%s" % page,
-        "  3. 在页面上手工勾选并接受许可条款（API 无法代办）。",
-        "  未接受时报错原文：Client has not agreed to the required terms and conditions",
-        "  已接受的许可清单可在 CDS 个人资料页查看。",
-        "",
-        "第 1 步：打开终端",
-        "  Windows：",
-        "    - 按 Win + R，输入 cmd 后回车；或",
-        "    - 点开始菜单，搜索 PowerShell 并打开。",
-        "  macOS：",
-        "    - 打开「访达」→ 应用程序 → 实用工具 → 终端。",
-        "",
-        "第 2 步：在终端里依次执行三条命令（把第一行换成解压后的目录）",
+        product_label,
+        f"CDS 数据集　{dataset}",
+        "生成时间　%s" % datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "=" * 68, "",
+        "1. 首次运行前",
+        "  登录 Copernicus CDS，打开下面的产品页，在下载表单底部手工接受数据许可。",
+        "  " + page + "?tab=download",
+        "  访问 https://cds.climate.copernicus.eu/how-to-api 获取个人访问令牌。",
+        "  将 .cdsapirc.example 复制到用户主目录，改名为 .cdsapirc，按示例填写令牌。",
+        "  Windows 用户主目录为 %USERPROFILE%，macOS 和 Linux 为 ~。",
+        "  url: https://cds.climate.copernicus.eu/api",
+        "  key: <你的个人访问令牌>",
+        "  key 只填令牌，不带 uid。凭证请保留在本机，无需提交给网站。", "",
+        "2. 解压后打开终端",
+        "  Windows 可在解压目录打开 PowerShell，或按 Win + R 输入 cmd。",
+        "  macOS 可在「应用程序」的「实用工具」中打开终端。",
+        "  进入解压目录，使用同一个 Python 环境执行以下命令（建议 Python 3.12）。",
         "  cd 解压后的目录路径",
         "  python -m pip install -r requirements.txt",
-        "  python era5_download.py",
-        "",
-        "【.cdsapirc 放在哪里】",
-        "  Windows：C:\\Users\\<你的用户名>\\.cdsapirc",
-        "  macOS：/Users/<你的用户名>/.cdsapirc",
-        "  Linux：/home/<你的用户名>/.cdsapirc",
-        "  内容为两行，注意没有 uid 字段：",
-        "    url: https://cds.climate.copernicus.eu/api",
-        "    key: <你的 API Key>",
-        "  旧式「uid:key」写法会走已废弃的 LegacyClient 分支而失败。",
-        "  同目录下的 .cdsapirc.example 可直接复制参考。",
-        "",
-        "【可选加速器】",
-        "  一键运行.bat（Windows）与 运行.sh（macOS / Linux）只是把上面第 2 步的",
-        "  三条命令合并执行，属于可选加速器。命令行不熟时可以双击 / 执行它们；",
-        "  不安装、不使用它们也完全可以，按第 2 步手工敲命令同样跑通全流程。",
-        "",
-        "【脚本会做什么】",
-        "  1. 读取本机 ~/.cdsapirc（脚本不接受任何命令行密钥参数）；",
-        "  2. 按下方烘焙好的参数向 CDS 提交请求并等待；",
-        "  3. 若下载结果是 ZIP（多变量或多文件请求可能如此）则自动解包；",
-        "  4. 把 netCDF 转为宽表 CSV，列名为 timestamp 加气象要素名，",
-        "     其中 temperature / dewpoint / pressure / mslp / precipitation /",
-        "     cloud_cover / humidity / snow_depth / wind_speed / wind_direction /",
-        "     geopotential_height 已完成单位换算；",
-        "  5. 时间列统一写成 ISO 8601 字符串，时间维名为 time 或 valid_time 均可，",
-        "     存在 expver 维（ERA5T 与最终产品并存）时会自动合并；",
-        "  6. 区域请求的多个格点会做区域平均，需要单点原值请把区域缩到单个格点。",
-        "",
-        "【输出文件】",
-        "  era5_download.nc        下载的原始 netCDF（返回 ZIP 时为其本身）",
-        "  era5_nc/*.nc            ZIP 解包出的 netCDF",
-        "  era5_export.csv         宽表 CSV，可直接拖回气象网站的「数据导入」Tab",
-        "",
-        "【本次请求摘要】",
+        "  python era5_download.py", "",
+        "  可选方式为 Windows 的「一键运行.bat」或 macOS/Linux 的「运行.sh」。",
+        "  已用终端执行上述命令时不需要再运行辅助脚本。",
+        "  按 ECMWF 建议，同一账号一次只运行一个脚本。等待期间保持联网和终端开启。",
+        "  可在 CDS 的 Your Requests 中查看队列。已有任务排队时请勿反复提交。", "",
+        "3. 本次选择",
+        *_payload_lines(clean),
+        f"  实际请求共 {len(batches or [clean]):,} 批，详见脚本 REQUESTS。逐月跳过无效日期。",
+        "  每批依次提交。不同网格和存档编码分开下载，ERA5-Land 固定场单独下载全球文件。", "",
+        "4. 如何使用结果",
+        "  era5_download*.nc 是原始网格。若 CDS 返回 ZIP，保留 .zip 并解压到 era5_nc/。",
+        "  固定场不受区域限制，保留全球原文件，不生成虚构时间序列。",
+        "  era5_export.csv 可用于气象网站的「数据导入」。timestamp 以 Z 标明 UTC，网站回导后显示北京时间。",
+        "  CSV 对各时次、各气压层分别做有效格点算术平均，未按面积加权。",
+        "  方向取圆平均，类型代码取众数。区域平均 u、v 合成矢量风速和来向，保留分量。",
+        "  气压层另存 pressure_level_hpa，站号 station_id 用于回导时区分各层。",
+        "  气温和土壤温度等由 K 转为 ℃，气压用 hPa，位势高度用 m。",
+        "  总云量 cloud_cover 按平台使用 0–10 十分量，其他云量比例转为百分数。",
+        "  大文件可直接使用 NetCDF。网站回导上限为 20 MiB、20 万行、200 列及 200 万个单元格。",
+        "  超过 200 列时另存 era5_export_part_01.csv 等分列表，保留同一时间轴，可逐份查看。",
     ]
-    lines.extend(_payload_lines(clean))
+    if dataset == "reanalysis-era5-land":
+        lines.extend([
+            "  ERA5-Land 小时累计量从当日 00 UTC 起算，00 UTC 的值对应前一天全天。",
+            "  precipitation_accumulated_mm 保留原始累计口径（mm）。",
+            "  仅在 01 UTC 或前一小时齐全时写入 precipitation 单小时降水量。",
+            "  所选时段缺少可差分的时次时只保留累计列。请勿将日内累计值直接相加。",
+        ])
+    if dataset == "reanalysis-era5-land-monthly-means":
+        lines.extend([
+            "  整月平均的累计量按日计。precipitation_mm_per_day 为平均日降水量（mm/日）。",
+            "  求月总量时乘当月实际天数。分时月均按各预报步长解释，保留累计量。",
+            "  分时月均的预报场和分析场分开下载。不同存档的时间坐标可能标为当月 1 日、2 日或月末。",
+            "  CSV 中月均时间统一用当月 1 日及对应 UTC 时次表示，仅作月份标签。原始时间见 NetCDF。",
+        ])
+        if clean.get("product_type") == ["monthly_averaged_reanalysis"] and any(
+                p.get("product_type") == ["monthly_averaged_reanalysis_by_hour_of_day"] for p in batches or []):
+            lines.extend([
+                "  本次选择包含 ECMWF 已确认的有误整月累计场（2022-09 至 2024-02）。",
+                "  仅对受影响的累计量，按官方说明改取分时月均 00 UTC 的 24 小时累计均值。",
+                "  其他日期和非累计变量不变。详见 ERA5-Land 文档的 Known issues 第 7 项。",
+                "  https://confluence.ecmwf.int/spaces/CKB/pages/140385202/ERA5-Land+data+documentation",
+            ])
+    if any(name.startswith("evaporation_from_") for name in clean["variable"]):
+        lines.append("  使用蒸散分量前请查阅 ECMWF 的 ERA5-Land 已知问题，脚本不交换原字段。")
+    if variables:
+        lines.extend(["", "5. 所选变量（API 名、常用短名及不同的 NetCDF 名、中文名、原单位与换算）"])
+        for name, v in variables.items():
+            note = "全球固定场" if v["invariant"] else {
+                "K2C": "→ ℃", "M2MM": "→ mm", "PA2HPA": "→ hPa", "FRAC2PCT": "→ %",
+                "FRAC2TENTHS": "→ 0–10", "GEOPOT2HEIGHT": "→ 位势高度 m",
+            }.get(v["scale"], "")
+            daily = "/日" if (v["accumulated"] and clean.get("product_type") == ["monthly_averaged_reanalysis"]) else ""
+            field_type = v.get("field_type", "")
+            short = " / ".join(dict.fromkeys((v["short"], v.get("nc_name", v["short"]))))
+            lines.append(f'  {name} ({short})　{v["label"]}　{v["unit"]}{daily} {note}{daily if note else ""} {field_type}'.rstrip())
     lines.extend([
-        "",
-        "【常见错误对照表】",
-        "  1. Client has not agreed to the required terms and conditions",
-        "     → 回第 0 步，在该数据集下载页手工接受许可后重试。",
-        "  2. HTTP 422（请求参数不被该数据集接受）",
-        "     → 核对变量名与键集；注意已废弃的 format 键已换成",
-        "       data_format（grib/netcdf）与 download_format（zip/unarchived）。",
-        "  3. HTTP 403，cost limits exceeded",
-        "     → 触发了 netCDF 成本限额，减少变量、缩短时段或缩小区域。",
-        "  4. Number of API queued requests for this dataset is temporarily limited",
-        "     → 排队请求数达上限，等待已有请求完成或减小请求规模后重试。",
-        "  5. 下载得到 ZIP",
-        "     → 正常现象，脚本会自动解包出全部 .nc 文件。",
-        "  6. 时间维叫 valid_time 而不是 time",
-        "     → 新版 netCDF 的正常命名，脚本两种都兼容。",
-        "  7. 缺少 .cdsapirc",
-        "     → 按上面的位置与内容创建配置文件后重试。",
-        "",
-        "【数据集规模提示】",
-        "  单个请求的字段数存在上限，超限不会报错而是长期排队；",
-        "  同一个数据集同时排队的请求数也有上限。请求过大时请分批下载。",
-        "",
+        "", "常见错误",
+        "  Client has not agreed to the required terms and conditions",
+        "  请在目标数据集网页手工接受许可。", "",
+        "  HTTP 401 或找不到 .cdsapirc",
+        "  检查用户主目录中的文件名及令牌，注意 Windows 不要多加 .txt。", "",
+        "  HTTP 422",
+        "  在 CDS 下载表单核对变量、时次、层次和实际发布日期。", "",
+        "  HTTP 403，cost limits exceeded",
+        "  CDS 的成本限制独立于字段上限。可减小区域、减少变量或缩短时段。", "",
+        "  Number of API queued requests for this dataset is temporarily limited",
+        "  请求队列已满，请等待已有任务完成后重试。", "",
+        "  CSV 转换失败",
+        "  请检查已安装的依赖及原始 NetCDF。脚本兼容 valid_time、time 和 expver。",
+        "  若只需原始网格数据，保留下载的 .nc 文件即可。", "",
     ])
     return "\n".join(lines)
 
@@ -697,6 +850,9 @@ def render_requirements():
         cdsapi>=0.7.7
         xarray
         netCDF4
+        h5netcdf>=1.5
+        h5py
+        numpy
         pandas
         ''')
 
@@ -719,9 +875,11 @@ def render_bat():
         )
         echo [2/2] 开始下载 ERA5 数据...
         python era5_download.py
+        set "result=%errorlevel%"
         echo.
-        echo 运行结束。若需重新下载，可直接再次双击本文件。
+        if "%result%"=="0" (echo 运行完成。) else (echo 运行未完成，请查看上方提示。)
         pause
+        exit /b %result%
         ''')
 
 
@@ -751,14 +909,14 @@ def _zip_date_time():
     return (now.year, now.month, now.day, now.hour, now.minute, now.second)
 
 
-def build_era5_zip(payload, dataset, product_label):
+def build_era5_zip(payload, dataset, product_label, *, batches=None, variables=None):
     """把六个文件打包成 ZIP，返回字节串（供 `st.download_button` 使用）。"""
     entries = (
-        ("era5_download.py", render_script(payload, dataset), 0o644),
+        ("era5_download.py", render_script(payload, dataset, batches=batches, variables=variables), 0o644),
         (".cdsapirc.example", render_cdsapirc_example(), 0o644),
-        ("README.txt", render_readme(payload, dataset, product_label), 0o644),
+        ("README.txt", render_readme(payload, dataset, product_label, batches=batches, variables=variables), 0o644),
         ("requirements.txt", render_requirements(), 0o644),
-        ("一键运行.bat", render_bat(), 0o644),
+        ("一键运行.bat", render_bat().replace("\n", "\r\n"), 0o644),
         ("运行.sh", render_sh(), 0o755),
     )
     buffer = io.BytesIO()
