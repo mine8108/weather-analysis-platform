@@ -55,7 +55,7 @@ def weather_scene(code, is_day=1) -> str:
 
 def format_value(value, suffix="", digits=0) -> str:
     n = number(value)
-    return "—" if n is None else f"{n:.{digits}f}{suffix}"
+    return "—" if n is None else f"{n:z.{digits}f}{suffix}"
 
 
 def build_cards(cities, weather, air_quality=None, *, active_city=None):
@@ -79,12 +79,17 @@ def build_cards(cities, weather, air_quality=None, *, active_city=None):
                            f"{abs(float(city['lon'])):.2f}°{'E' if float(city['lon']) >= 0 else 'W'}",
             "scene": weather_scene(code, wx.get("is_day", 1)),
             "is_day": wx.get("is_day", 1) != 0,
-            "condition": WEATHER_LABELS.get(code, "天气未知") if loaded else "暂无天气数据",
-            "temperature": format_value(wx.get("temp"), "°"),
-            "high_low": f"{format_value(wx.get('t_max'), '°')} / {format_value(wx.get('t_min'), '°')}",
+            "source": str(wx.get("source", "Open-Meteo")) if loaded else "",
+            "trend": wx.get("trend") if loaded and not wx.get("stale") else None,
+            "condition": (wx.get("condition") or WEATHER_LABELS.get(code, "天气未知")) if loaded else "暂无天气数据",
+            "temperature": format_value(wx.get("temp"), "°", 1),
+            "high_low": f"{format_value(wx.get('t_max'), '°', 1)} / {format_value(wx.get('t_min'), '°', 1)}",
             "humidity": format_value(wx.get("humidity"), "%"),
             "wind": format_value(wx.get("wind"), " m/s", 1),
             "aqi": format_value(aq.get("aqi")), "aqi_level": str(aq.get("level") or ""),
+            "aqi_kind": aq.get("kind"), "aqi_source": aq.get("source"),
+            "aqi_at": aq.get("valid_at"), "aqi_city": aq.get("city"),
+            "aqi_partial": bool(aq.get("incomplete")),
             "valid_at": str(wx.get("valid_at") or ""),
             "timezone": str(wx.get("timezone") or ""),
             "fetched_at": str(wx.get("fetched_at") or ""),

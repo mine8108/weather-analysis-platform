@@ -93,6 +93,12 @@ def compute_metrics(merged, var_names=None):
 # 图表构建（纯函数，返回 go.Figure）
 # ============================================================
 
+def _hover_value(var, axis="y"):
+    """Format only the displayed reading. Keep raw pairs for verification and export."""
+    spec = ".0f" if var == "humidity" else ".1f"
+    return f"%{{{axis}:{spec}}}"
+
+
 def make_scatter_1to1(merged, var, label):
     """1:1 散点图：实况 vs 预报 + 理想对角线。"""
     o = merged[f"{var}_obs"].to_numpy(dtype=float)
@@ -110,7 +116,7 @@ def make_scatter_1to1(merged, var, label):
     fig.add_trace(go.Scatter(
         x=o, y=f, mode="markers", name="样本",
         marker=dict(size=6, opacity=0.6, color="#3b82f6"),
-        hovertemplate="实况 %{x:.2f}<br>预报 %{y:.2f}<extra></extra>",
+        hovertemplate=f"实况 {_hover_value(var, 'x')}<br>预报 {_hover_value(var)}<extra></extra>",
     ))
     fig.add_trace(go.Scatter(
         x=[lo - pad, hi + pad], y=[lo - pad, hi + pad],
@@ -133,12 +139,12 @@ def make_timeseries_overlay(merged, var, label):
     fig.add_trace(go.Scatter(
         x=merged["timestamp"], y=merged[f"{var}_obs"], mode="lines",
         name="实况", line=dict(color="#22c55e", width=2),
-        hovertemplate="%{x|%m-%d %H:%M}<br>实况 %{y:.2f}<extra></extra>",
+        hovertemplate="%{x|%m-%d %H:%M}<br>实况 " + _hover_value(var) + "<extra></extra>",
     ))
     fig.add_trace(go.Scatter(
         x=merged["timestamp"], y=merged[f"{var}_fc"], mode="lines",
         name="GFS 预报", line=dict(color="#3b82f6", width=2, dash="dot"),
-        hovertemplate="%{x|%m-%d %H:%M}<br>预报 %{y:.2f}<extra></extra>",
+        hovertemplate="%{x|%m-%d %H:%M}<br>预报 " + _hover_value(var) + "<extra></extra>",
     ))
     fig.update_layout(
         title=f"{label} 时间序列对比",

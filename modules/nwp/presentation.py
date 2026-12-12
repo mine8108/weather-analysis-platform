@@ -8,6 +8,7 @@ from plotly.subplots import make_subplots
 
 from modules.chart_theme import apply as apply_theme
 from modules.design_tokens import tokens_for
+from modules.weather_view_model import WEATHER_LABELS
 
 
 def numeric_series(frame, field):
@@ -58,7 +59,52 @@ def forecast_summary(frame):
             "valid_rain_hours": int(rain.notna().sum()), "hours": expected}
 
 
-def forecast_figure(frame, *, apparent=True, precipitation_hours=12, probability=False, dark=False, context=None):
+def daily_forecasts(frame, full):
+    """Daily readings use Beijing dates. Do not split native intervals across midnight."""
+    rows = []
+    ends = full.timestamp
+    hourly = numeric_series(full, "precipitation").where(lambda s: s >= 0)
+    native = numeric_series(full, "precipitation_3h").where(lambda s: s >= 0)
+    for day, values in frame.groupby(frame.timestamp.dt.normalize()):
+        limit = day + pd.Timedelta(days=1)
+        one = hourly.loc[(ends > day) & (ends <= limit)].dropna()
+        three = native.loc[(ends >= day + pd.Timedelta(hours=3)) & (ends <= limit)].dropna()
+        hours = len(one) + 3 * len(three)
+        total = float(one.sum() + three.sum()) if hours else None
+        temps = numeric_series(values, "temperature").dropna()
+        codes = numeric_series(values, "weather_code").dropna()
+        clouds = numeric_series(values, "cloud_cover").where(lambda s: s.between(0, 100)).mean()
+        condition = "天气待定"
+        if not codes.empty:
+            severe = codes.loc[codes >= 51]
+            code = int(severe.max() if len(severe) else codes.mode().iloc[0])
+            condition = WEATHER_LABELS.get(code, condition)
+        elif pd.notna(clouds):
+            condition = "晴" if clouds < 10 else "晴间多云" if clouds < 30 else "多云" if clouds < 80 else "阴"
+        if total is not None and total >= .1 and (codes.empty or codes.max() < 51):
+            condition = "有降水"
+        rows.append(dict(date=day.date().isoformat(), low=temps.min(), high=temps.max(), samples=len(temps),
+                         condition=condition, rain=total, rain_hours=hours,
+                         wind=numeric_series(values, "wind_speed").max()))
+        if len(rows) == 7:
+            break
+    return rows
+
+
+def temperature_changes(hours):
+    """Compare only pairs exactly 24 hours apart. An unavailable comparison is not a zero drop."""
+    series = numeric_series(hours, "temperature").copy()
+    series.index = pd.DatetimeIndex(hours.timestamp)
+    good = series.dropna()
+    drops = (series.shift(freq="24h") - series).dropna()
+    return dict(minimum=good.min(), minimum_at=good.idxmin() if len(good) else None,
+                maximum_at=good.idxmax() if len(good) else None,
+                drop=max(0., float(drops.max())) if len(drops) else None,
+                drop_at=drops.idxmax() if len(drops) and drops.max() > 0 else None, pairs=len(drops))
+
+
+def forecast_figure(frame, *, apparent=True, precipitation_hours=12, probability=False, dark=False, context=None,
+                    show_native=True):
     from html import escape
     t = tokens_for(dark)
     context = context or {}
@@ -74,29 +120,47 @@ def forecast_figure(frame, *, apparent=True, precipitation_hours=12, probability
                         row_heights=[.58, .25, .17] if show_probability else [.66, .34], vertical_spacing=.09)
     fig.add_trace(go.Scatter(x=times, y=temp, mode="lines", name="2 m 气温", connectgaps=False,
                             line=dict(color=t["temp"], width=2.4), hovertemplate=hover_context + "%{y:.1f} °C<extra>气温</extra>"), row=1, col=1)
-    if apparent and "apparent_temperature" in frame:
+    if apparent and numeric_series(frame, "apparent_temperature").notna().any():
         fig.add_trace(go.Scatter(x=times, y=numeric_series(frame, "apparent_temperature"), mode="lines",
                                 name="体感温度", connectgaps=False, line=dict(color=t["wind"], width=1.8, dash="dash"),
                                 hovertemplate=hover_context + "%{y:.1f} °C<extra>体感温度</extra>"), row=1, col=1)
     if temp.notna().any():
         for i, extrema_label, color in [(temp.idxmax(), "最高", t["temp"]), (temp.idxmin(), "最低", t["humid"])]:
             fig.add_trace(go.Scatter(x=[times.loc[i]], y=[temp.loc[i]], mode="markers+text",
-                                    text=[f"{temp.loc[i]:.1f}°C"], textposition="top center", cliponaxis=False, showlegend=False,
+                                    text=[f"{temp.loc[i]:z.1f}°C"],
+                                    textposition="top center" if extrema_label == "最高" else "bottom center",
+                                    cliponaxis=False, showlegend=False,
                                     marker=dict(size=8, color=color), textfont=dict(color=color, size=12),
                                     hovertemplate=hover_context + f"{extrema_label}气温 %{{y:.1f}} °C<extra></extra>"), row=1, col=1)
     rain = precipitation_windows(frame, precipitation_hours)
+    native = numeric_series(frame, "precipitation_3h").where(lambda s: s >= 0)
+    if native.notna().any():
+        last_hourly = times[native.notna()].min() - pd.Timedelta(hours=3)
+        rain = rain.loc[rain["start"] < last_hourly]
     centers = rain["start"] + pd.Timedelta(hours=precipitation_hours / 2)
     custom = [[a.strftime("%m/%d %H:%M"), b.strftime("%m/%d %H:%M"), int(n)]
               for a, b, n in zip(rain["start"], rain["end"], rain["valid_hours"])]
     fig.add_trace(go.Bar(x=centers, y=rain["precipitation"], name=f"{precipitation_hours} 小时累计降水",
                         width=precipitation_hours * 3600000 * .72, marker_color=t["rain"], customdata=custom,
                         hovertemplate=f"{label} · {source}<br>" + "%{customdata[0]} 至 %{customdata[1]}（UTC+8）<br>%{y:.1f} mm<extra>累计降水</extra>"), row=2, col=1)
+    if show_native and native.notna().any():
+        ends = times.loc[native.notna()]
+        starts = ends - pd.Timedelta(hours=3)
+        intervals = [[a.strftime("%m/%d %H:%M"), b.strftime("%m/%d %H:%M")] for a, b in zip(starts, ends)]
+        fig.add_trace(go.Bar(x=starts + pd.Timedelta(minutes=90), y=native.dropna(), width=2.4 * 3600000,
+                            marker_color="#128275", marker_pattern_shape="/", customdata=intervals,
+                            name="原生 3 小时降水", hovertemplate=f"{label} · {source}<br>"
+                            + "%{customdata[0]} 至 %{customdata[1]}（UTC+8）<br>%{y:.1f} mm<extra>原生 3 小时</extra>"),
+                      row=2, col=1)
     if show_probability:
         fig.add_trace(go.Scatter(x=times, y=prob, name="降水概率（接口原值）", connectgaps=False,
                                 line=dict(color=t["humid"], width=1.6, dash="dot"), hovertemplate="%{y:.0f}%<extra>降水概率</extra>"), row=3, col=1)
         fig.update_yaxes(title_text="概率 / %", range=[0, 100], row=3, col=1)
-    fig.update_yaxes(title_text="气温 / °C", row=1, col=1)
-    fig.update_yaxes(title_text=f"{precipitation_hours}h 降水 / mm", rangemode="tozero", row=2, col=1)
+    fig.update_yaxes(title_text="气温 / °C", tickformat=".1f", hoverformat=".1f",
+                     automargin=True, row=1, col=1)
+    # Keep the default scale wide enough for distinct tenths on very dry days.
+    fig.update_yaxes(title_text="降水 / mm", rangemode="tozero", tickformat=".1f", hoverformat=".1f",
+                     autorangeoptions=dict(include=0.5), automargin=True, row=2, col=1)
     fig.update_xaxes(tickformat="%m/%d\n%H:%M", showgrid=True, matches="x", row=rows, col=1,
                      title_text="有效时间 · 北京时间（UTC+8）")
     fig.update_layout(height=430 if show_probability else 310,

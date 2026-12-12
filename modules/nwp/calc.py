@@ -107,7 +107,7 @@ def _analyze_forecast(fdf):
         else:
             level, icon_ = "黄色", "[黄]"
         lv_num = level_label(level)
-        hot_detail = f"未来{ndays}天中{len(hot)}天日最高气温>={_high['黄色']:.0f}C，峰值{peak:.1f}C ({peak_date})"
+        hot_detail = f"未来{ndays}天中{len(hot)}天日最高气温≥{_high['黄色']:g}°C，峰值 {peak:.1f} °C（{peak_date}）"
         if max_consec_hot >= 3:
             # dmax_t 的索引是 datetime.date，拼进文案前必须先转字符串；
             # 原实现直接 join 日期对象，连续 3 天高温时会抛 TypeError。
@@ -274,7 +274,7 @@ def _analyze_forecast(fdf):
             ssd_note = f"，体感舒适度 SSD={ssd_hot:.1f}（炎热不舒适）" if ssd_hot >= 29 else ""
             results["coupling"].append({
                 "type": "热应激风险", "severity": "危险",
-                "detail": f"高温({hot.max():.1f}C)叠加高湿({hot_rh.mean():.0f}%)，体感温度显著升高{ssd_note}，户外活动需防范中暑。",
+                "detail": f"高温（{hot.max():.1f} °C）叠加高湿（{hot_rh.mean():.0f}%），体感温度显著升高{ssd_note}，户外活动需防范中暑。",
                 "icon": "[热]",
             })
     if len(windy) > 0 and len(heavy) > 0:
@@ -289,7 +289,7 @@ def _analyze_forecast(fdf):
     if diurnal.max() >= 15:
         results["coupling"].append({
             "type": "温差过大", "severity": "注意",
-            "detail": f"日较差最大达 {diurnal.max():.1f}C ({diurnal.idxmax()})，昼夜温差显著，注意适时增减衣物。",
+            "detail": f"日较差最大达 {diurnal.max():.1f} °C（{diurnal.idxmax()}），昼夜温差显著，注意适时增减衣物。",
             "icon": "[差]",
         })
     # 热带夜
@@ -302,13 +302,13 @@ def _analyze_forecast(fdf):
         })
 
     # ----- 7. 总述（更精准） -----
-    parts = ([f"未来{ndays}天气温{t_trend}（{diff_mean:+.1f}℃，{t_volatility}，标准差 {overall_std:.1f}℃）"]
+    parts = ([f"未来{ndays}天气温{t_trend}（{diff_mean:+z.1f} °C，{t_volatility}，标准差 {overall_std:.1f} °C）"]
              if np.isfinite(diff_mean) and np.isfinite(overall_std)
              else ["有效日数不足，暂不判断日际气温变化"])
     if fdf["precipitation"].isna().any() or len(fdf) < ndays * 24:
         parts.append("降水时次不完整，统计仅覆盖有效时次")
     elif precip_days > 0:
-        parts.append(f"共{precip_days}个降水日，累计{results['extremes']['total_precip']:.0f} mm")
+        parts.append(f"共{precip_days}个降水日，累计{results['extremes']['total_precip']:.1f} mm")
         if max_consec_rain >= 3:
             parts.append(f"最长连续{max_consec_rain}天有降水")
     else:
@@ -325,7 +325,7 @@ def _analyze_forecast(fdf):
          "agri": results["recommendations"]["agri"]}
 
     if len(hot) > 0:
-        t["travel"].append(f"未来{len(hot)}天有高温 ({hot.max():.0f}C)，外出避开 11:00-15:00 时段，备足饮水。")
+        t["travel"].append(f"未来有{len(hot)}天高温（最高 {hot.max():.1f} °C），外出避开 11:00-15:00 时段，备足饮水。")
         t["agri"].append(f"高温天气 ({len(hot)} 天 >={_high['黄色']:g}℃, 连续最多{max_consec_hot}天)：及时灌溉降温；设施大棚覆盖遮阳网；禽畜采取喷淋降温。")
 
     if max_consec_hot >= 5:
@@ -350,7 +350,7 @@ def _analyze_forecast(fdf):
         t["travel"].append(f"{warm_nights}天热带夜(夜间>=25C)：睡前通风，空调温度不宜过低。")
 
     if diurnal.max() >= 15:
-        t["travel"].append(f"昼夜温差大 ({diurnal.max():.0f}C)：早晚凉午间热，建议叠穿方便增减。")
+        t["travel"].append(f"昼夜温差大（{diurnal.max():.1f} °C），早晚凉午间热，建议叠穿方便增减。")
 
     if len(results["coupling"]) > 0:
         for c in results["coupling"]:
@@ -547,7 +547,9 @@ def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None):
                     "drying": ("precipitation", "humidity", "wind_speed"),
                     "uv": ("temperature",)}
     for key, required in requirements.items():
-        if not all(field_complete[name] for name in required) or (key == "uv" and not np.isfinite(wcode)):
+        missing_code = key == "uv" and not np.isfinite(wcode)
+        if missing_code or not all(field_complete[name] for name in required):
+            reason = "缺少天气码，无法估算紫外线" if missing_code else "未来 72 小时所需要素不全，暂无法计算"
             indices[key] = {"level": "数据不足", "score": "—",
-                            "advice": "未来 72 小时预报缺测，暂无法计算", "color": "text-secondary"}
+                            "advice": reason, "color": "text-secondary"}
     return indices

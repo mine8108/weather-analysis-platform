@@ -22,7 +22,7 @@ MODULES = """
     nwp/__init__ nwp/calc nwp/contract nwp/figures nwp/presentation nwp/time_window
     report/__init__ report/base report/plain report/preview report/professional
 """.split()
-API = "__init__ accounts core forecast main observations vision".split()
+API = "__init__ accounts core forecast forecast_air main observations vision weather_sources".split()
 WEB = """
     index.html style.css app.js common.js workspace.js
     observations.js observations.css forecast.js forecast.css vision.js vision.css

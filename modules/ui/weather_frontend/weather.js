@@ -69,7 +69,22 @@ export default function(component) {
     const info = el('div'); info.append(el('h2', 'wc-dialog-city', city.name));
     info.append(el('p', 'wc-dialog-description', city.coordinates));
     if (city.landmark) info.append(el('p', 'wc-dialog-landmark', `城市地标 · ${city.landmark.name}`));
-    if (city.loaded) info.append(el('p', 'wc-dialog-description', `${city.temperature}  ${city.condition}  ·  今日 ${city.high_low}`));
+    if (city.loaded) {
+      const range = city.high_low === '— / —' ? '' : ' · 今日 ' + city.high_low;
+      info.append(el('p', 'wc-dialog-description', `${city.temperature}  ${city.condition}${range}`));
+      info.append(el('p', 'wc-dialog-description', [city.source || 'Open-Meteo', city.valid_at?.replace('T', ' '), city.timezone,
+        city.stale ? '上次成功数据' : ''].filter(Boolean).join(' · ')));
+    }
+    if (city.aqi_kind && city.aqi !== '—') {
+      const label = city.aqi_kind === 'observed' ? city.aqi_city + '城市监测' : 'HJ 633—2026 模式估算' + (city.aqi_partial ? '（部分要素）' : '');
+      info.append(el('p', 'wc-dialog-description', [label + ' AQI ' + city.aqi + ' ' + city.aqi_level,
+        city.aqi_source, city.aqi_at ? city.aqi_at.replace('T',' ') + ' 北京时间' : '', city.aqi_stale ? '上次更新' : ''].filter(Boolean).join(' · ')));
+    }
+    if (city.trend) {
+      const valid = city.trend.values.filter(Number.isFinite);
+      info.append(el('p','wc-dialog-description',
+        `未来 24 小时 · ${Math.min(...valid).toFixed(1)} 至 ${Math.max(...valid).toFixed(1)}°C · 每 ${city.trend.step} 小时`));
+    }
     if (city.sample) info.append(el('p', 'wc-dialog-description', `${city.temperature}  ${city.condition}  ·  离线示例`));
     header.append(info);
     dialog.append(header, el('h3', 'wc-dialog-question', `查看${city.name}未来几天的天气？`));
@@ -85,7 +100,7 @@ export default function(component) {
     };
     [3, 7, 16].forEach(n => { const b = button(`${n} 天`, null, () => { days = n; refreshDates(); }, 'wc-period'); periodButtons.push(b); periods.append(b); });
     refreshDates(); dialog.append(periods, dateText);
-    dialog.append(el('div', 'wc-dialog-meta', '数据来源  Open-Meteo · GFS\n较远时效的预报变化可能更大，请结合最新起报资料判断。'));
+    dialog.append(el('div', 'wc-dialog-meta', '数值预报使用 NOAA GFS，供应渠道以结果页为准。\n较远时效的预报变化可能更大，请结合最新起报资料判断。'));
     const footer = el('div', 'wc-dialog-footer');
     footer.append(el('small', '', '确认前保留当前页面、筛选条件和已生成结果。'));
     footer.append(button('取消', null, closeDialog));
@@ -99,7 +114,7 @@ export default function(component) {
     const card = el('button', 'wc-card' + (city.active ? ' active' : '')); card.type = 'button';
     card.dataset.scene = city.scene; card.dataset.night = String(!city.is_day); card.dataset.cityId = city.id; card.dataset.motion = 'static';
     card.setAttribute('aria-label', `${city.name}，${city.temperature}，${city.condition}。查看城市预报`);
-    card.title = !city.loaded ? [city.name, city.coordinates, '暂无天气数据'].join(' · ') : [city.name, city.coordinates, city.valid_at ? `天气有效时间 ${city.valid_at} ${city.timezone}` : '', city.stale ? '上次成功数据，刷新未成功' : 'Open-Meteo 模式天气'].filter(Boolean).join(' · ');
+    card.title = !city.loaded ? [city.name, city.coordinates, '暂无天气数据'].join(' · ') : [city.name, city.coordinates, city.source || 'Open-Meteo', city.valid_at ? `天气有效时间 ${city.valid_at} ${city.timezone}` : '', city.stale ? '上次成功数据，刷新未成功' : '模式天气'].filter(Boolean).join(' · ');
     // Group the art separately from labels so the city dialog can reuse the exact scene.
     const artwork = data.illustrated ? el('span', 'wc-picture') : null;
     const backdrop = artwork || card;
@@ -138,9 +153,11 @@ export default function(component) {
     const cityLine = el('span', 'wc-city-line'); cityLine.append(el('span', 'wc-city-name', city.name), el('span', 'wc-coordinates', city.coordinates)); card.append(cityLine);
     if (city.active) { const a = el('span', 'wc-active'); a.append(icon('check_circle'), el('span', '', '正在分析')); card.append(a); }
     const values = el('span', 'wc-main-values'); values.append(el('span', 'wc-temperature', city.temperature));
-    const conditions = el('span', 'wc-conditions'); conditions.append(el('span', 'wc-condition', city.condition), el('span', 'wc-high-low', city.high_low)); values.append(conditions); card.append(values);
+    const range = city.loaded && city.high_low === '— / —' ? (city.valid_at || '').slice(11,16) + ' 北京时间' : city.high_low;
+    const conditions = el('span', 'wc-conditions'); conditions.append(el('span', 'wc-condition', city.condition), el('span', 'wc-high-low', range)); values.append(conditions); card.append(values);
     const details = el('span', 'wc-detail');
-    [['humidity_percentage', `湿度 ${city.humidity}`], ['air', city.wind], ['eco', city.aqi === '—' ? 'AQI —' : `AQI ${city.aqi}`]].forEach(([sym, text]) => { const d = el('span', 'wc-detail-item'); d.append(icon(sym), el('span', '', text)); details.append(d); });
+    const air = city.aqi_kind === 'observed' ? '监测 AQI' : city.aqi_kind ? '估算 AQI' : 'AQI';
+    [['humidity_percentage', `湿度 ${city.humidity}`], ['air', city.wind], ['eco', `${air} ${city.aqi}`]].forEach(([sym, text]) => { const d = el('span', 'wc-detail-item'); d.append(icon(sym), el('span', '', text)); details.append(d); });
     card.append(details);
     const arrow = el('span', 'wc-open'); arrow.append(icon('arrow_forward')); card.append(arrow);
     if (city.stale || city.aqi_stale) card.append(el('span', 'wc-stale', city.stale ? '天气为上次更新' : 'AQI 为上次更新'));
@@ -195,7 +212,7 @@ export default function(component) {
   } else if (data.expanded) {
     root.append(cardsContainer);
     const note = el('div', 'wc-footnote');
-    note.append(el('span', '', data.offline ? '仅供预览，示例天气不参与分析和报告。' : 'Open-Meteo 模式天气 · 卡片时间按地点时区显示 · 场景为天气与城市插画'));
+    note.append(el('span', '', data.offline ? '仅供预览，示例天气不参与分析和报告。' : '模式天气 · 点击城市查看来源和有效时间 · 场景为天气与城市插画'));
     if (!data.offline) note.append(el('span', '', data.illustrated ? '点击城市查看预报' : '点击城市查看预报 · 悬停天气图像发现地标彩蛋'));
     root.append(note);
   } else {

@@ -21,11 +21,23 @@ def test_same_name_cities_never_share_weather():
     b = {"zh": "同名城", "lat": 30.57, "lon": 104.07}
     assert city_id(a) != city_id(b)
     cards = build_cards([a, b], {city_id(a): {"temp": 20, "code": 3}, city_id(b): {"temp": 25, "code": 65}})
-    assert [c["temperature"] for c in cards] == ["20°", "25°"]
+    assert [c["temperature"] for c in cards] == ["20.0°", "25.0°"]
     assert [c["condition"] for c in cards] == ["阴", "大雨"]
     assert build_cards([a], {})[0]["temperature"] == "—"
     assert weather_scene(0, 0) == "night"
     assert weather_scene(3, 0) == "overcast"
+
+
+def test_wall_readings_are_display_only_and_distinguish_missing_from_zero():
+    city = {"zh": "北京", "lat": 39.9, "lon": 116.4}
+    key = city_id(city)
+    wx = dict(temp=-0.023, wind=3.267, humidity=68.64, t_max=4.81, t_min=-5.99)
+    card = build_cards([city], {key: wx}, {key: {"aqi": 29.1}})[0]
+    assert card["temperature"] == "0.0°" and card["high_low"] == "4.8° / -6.0°"
+    assert (card["wind"], card["humidity"], card["aqi"]) == ("3.3 m/s", "69%", "29")
+    assert wx["temp"] == -0.023 and wx["wind"] == 3.267
+    empty = build_cards([city], {key: {"temp": float("nan"), "wind": None}})[0]
+    assert not empty["loaded"] and empty["temperature"] == empty["wind"] == "—"
 
 
 def test_browser_cannot_supply_coordinates_or_an_arbitrary_city():

@@ -2,7 +2,7 @@
 
 气象工作台支持 Streamlit Community Cloud 和独立部署，两个入口共用同一套界面和接口。用户可以导入气温、气压、湿度、风、云、能见度、天气现象等观测数据，平台自动完成**数据可视化**、**国家预警标准匹配**、**多要素耦合分析**，并生成**公众出行 / 农业生产建议**与可导出的分析报告。
 
-> 全部依赖均为开源库，外部数据接口（Open-Meteo 气象 / 空气质量 / GFS 预报）**无需任何 API Key**。进入主程序需先登录，因此还需配置 Supabase 密钥（见下方「登录与多用户私有数据」）。
+> 默认气象和空气质量渠道无需额外申请密钥。OpenWeather 空气质量备用预报可按需启用。进入主程序需先登录，Supabase 配置见下方「登录与多用户私有数据」。
 
 ---
 
@@ -16,7 +16,7 @@
 | **AI 读图解析** | 上传气象图（天气图 / 卫星云图 / 雷达回波 / 模式形势图），由多模态模型输出**六段式结构化解读**（图面要素 → 分布特征 → 关键数值 → 趋势演变 → 风险结论）；图片四重上限（5 张 / 原始 1.5MB / 提交 1.5MB / 合计 7.5MB）；**用量记账与配额**（服务端每用户每日配额，次数与 token 双维度，刷新页面不可绕过；默认每日 10 次 / 8 万 token，Qwen默认、Terra xhigh与Sol high可选，单次生成上限32768且受本次预留预算约束，管理员可在面板按用户调配额；失败同样计费故按尝试计数，并显示本会话累计真实消耗）；**不依赖已导入数据**；可导出 Word（含原图）与 Markdown。调用失败不做文本降级 |
 | **报文解码** | 粘贴 METAR / SYNOP 标准报文，自动解析为结构化数据 |
 | **报告导出** | 处理后数据与 GFS 预报数据导出 CSV；一键生成 Word 分析报告（专业版为表格化排版、通俗版为叙述式），报告内不含图片 |
-| **数值预报 (GFS)** | 接入 Open-Meteo **GFS 数值预报（免注册，最长 16 天）**：气温/体感温度/降水时间序列、空气质量预报（AQI 六级分档，口径见 `AQI_STANDARD_LABEL`）、未来 72 小时高温预报面板（含 35/37/40℃ 国家阈值线）、风玫瑰预报、预报验证（GFS vs 实况） |
+| **数值预报 (GFS)** | 仅使用 NOAA GFS，最长 16 天。可在 Open-Meteo 和 Dynamical 之间自动切换或手动选择。提供逐日预报、气温与降水趋势、未来 72 小时气温与降温幅度、风玫瑰图和预报验证。空气质量单独获取。天气墙可另用 7Timer!，卡片标明来源。 |
 | **明暗主题** | 浅色 / 暗色一键切换（登录用户偏好云端同步，未登录时本地保存）；全站配色由 `design_tokens` 单一真相源驱动，图表随主题重绘，明暗切换不重载数据 |
 | **用户手册** | 侧边栏「📖 用户使用手册」入口，**14 章**详细说明，不占用 Tab 编号；正文唯一真相源为 `docs/用户使用手册.md`，应用内阅读并可现场导出独立 HTML |
 
@@ -185,7 +185,7 @@ python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（当前共 **686** 项；`tests/test_weather_wall.py` 依赖 pytest，且其中的 AppTest 用例单跑需要登录态）：
+其余用例用 pytest 运行全部（当前共 **695** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
@@ -258,7 +258,9 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 3. 点击 **New app** → 选择本仓库 → 分支 `main` → 主文件填写 `app.py`。
 4. 点击 **Deploy**，约 1–2 分钟后获得公开访问链接。
 
-所有依赖联网的功能（Open-Meteo 气象 / 空气质量 / GFS 预报拉取）在云端均可正常使用。**但登录已是进入主程序的前置条件**：未配置 Supabase 密钥时，`app.py` 会停在登录页并提示如何写入 `.streamlit/secrets.toml`（不会崩溃），因此线上部署必须配置 4 项密钥——`SUPABASE_URL`、`SUPABASE_ANON_KEY`、`SUPABASE_SERVICE_ROLE_KEY`、`ADMIN_PASSWORD`（见下方章节）。
+线上部署需配置 `SUPABASE_URL`、`SUPABASE_ANON_KEY`、`SUPABASE_SERVICE_ROLE_KEY` 和 `ADMIN_PASSWORD`。用户登录后才能查询天气与预报。
+
+空气质量优先使用 Open-Meteo 提供的 CAMS 预报。在服务端环境变量或 Streamlit Secrets 顶层设置 `OPENWEATHER_AIR_KEY` 可启用 OpenWeather 备用预报。未配置时自动跳过该渠道。缺少有效预报时，若有匹配城市的近期监测值，页面单独显示监测城市和时间。
 
 **读图解析默认使用 Qwen3.8 Flash**，可选 GPT-6.1 Terra xhigh 与 Sol high 专业增强。Qwen使用 `QWEN_VISION_API_KEY`，也可复用本机的 `BASELINE_VISION_API_KEY` 或原Qwen的 `LLM_VISION_*` 配置；两个OpenAI选项使用独立的 `OPENAI_API_KEY`，不会混用密钥。支持进程环境变量、Streamlit Secrets与被Git忽略的 `.env.local`。Qwen流式接收，OpenAI后台任务只创建一次，自动查看进度180秒后可手动取回。切换模型与报告导出不会重新生成。三种模型的生成上限均为32768，并受本次预留预算约束；正文800至2000字。
 
@@ -268,7 +270,7 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 
 预警阈值体系依据**中国气象局《气象灾害预警信号发布与传播办法》（第 16 号令）**的国家标准实现，覆盖高温、寒潮、大风、大雾、暴雨、霜冻、雷电、霾八类灾害的蓝/黄/橙/红四级。侧边栏「自定义检测阈值」面板提供**七组**输入：高温、大风、大雾、暴雨、霜冻、霾、雷电（雷电为时间窗口而非数值阈值）。默认值即国家标准值，修改后点「[OK] 应用自定义阈值」生效，仅影响当前会话；`analyzer.set_custom_thresholds()` 亦可在代码侧覆盖。
 
-空气质量相关有两套口径，页面上分别标注：**AQI 分指数**用 `config.AQI_STANDARD_LABEL`（当前为 HJ 633-2012，因 2026 版表 1 的断点数值无法公开核实），**浓度达标限值**用 `config.LIMIT_STANDARD_LABEL`。两者不是同一张表，不要把 AQI 等级与浓度达标混读。
+天气墙和数值预报从逐小时模式浓度按 HJ 633—2026 估算 AQI，标注为“模式估算”。城市监测值沿用发布值，不用于生成未来曲线。其他模块仍沿用 `config.AQI_STANDARD_LABEL` 和 `config.LIMIT_STANDARD_LABEL` 分别标注 AQI 计算口径与浓度达标限值。
 
 ---
 

@@ -14,7 +14,7 @@ def make_intent(city, days=7, *, model="gfs_seamless", source_route="forecast", 
     identity = city_id(city)
     if type(days) is not int or not 1 <= days <= 16:
         raise ValueError("预报时段须为 1 至 16 天")
-    if model not in {"gfs_seamless", None}:
+    if model not in {"gfs_seamless", "ncep_gfs013", None}:
         raise ValueError("未知预报模式")
     return {"request_id": uuid4().hex, "city_id": identity,
             "city": {"id": identity, "name": str(city.get("zh") or city.get("name") or "选定地点")[:40],

@@ -30,7 +30,7 @@ def _aq_color(token: str, dark: bool | None = None) -> str:
     return token_value(token, dark)
 
 
-def air_quality_aqi_chart(aq_df, dark=None):
+def air_quality_aqi_chart(aq_df, dark=None, *, estimate=False):
     """国标 AQI 折线 + 六级色带，色带 / 折线 / 图例三层互不遮挡。
     X 轴为 timestamp，与 GFS 时间轴对齐。
 
@@ -46,6 +46,7 @@ def air_quality_aqi_chart(aq_df, dark=None):
     if dark is None:
         dark = _is_dark()
 
+    index_name = "AQI 模式估算" if estimate else "国标 AQI"
     ts = aq_df["timestamp"]
     aqi = pd.to_numeric(aq_df["aqi"], errors="coerce")
     valid = aqi.dropna()
@@ -75,10 +76,10 @@ def air_quality_aqi_chart(aq_df, dark=None):
     else:
         _levels = np.array([_level_of(v)[0] if pd.notna(v) else "—" for v in aqi])
     fig.add_trace(go.Scatter(
-        x=ts, y=aqi, mode="lines", name="国标 AQI",
+        x=ts, y=aqi, mode="lines", name=index_name, connectgaps=False,
         line=dict(color="#1d4ed8" if not dark else "#60a5fa", width=2.6),
         customdata=_levels,
-        hovertemplate="%{x|%m-%d %H:%M}<br>国标 AQI %{y:.0f}（%{customdata}）<extra></extra>",
+        hovertemplate="%{x|%m-%d %H:%M}<br>" + index_name + " %{y:.0f}（%{customdata}）<extra></extra>",
     ))
 
     # ---- 三、Y 轴：贴合数据峰值并抬到最近的分档边界，保证色带完整可辨 ----
@@ -140,7 +141,7 @@ def air_quality_aqi_chart(aq_df, dark=None):
 
     # ---- 六、坐标轴与版式 ----
     fig.update_layout(
-        xaxis_title="时间", yaxis_title="国标 AQI",
+        xaxis_title="时间", yaxis_title=index_name,
         hovermode="x unified", height=360,
         margin=dict(l=48, r=20, t=64, b=56),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
@@ -156,7 +157,7 @@ def air_quality_aqi_chart(aq_df, dark=None):
 
 
 def _high_temp_72h_panel(hh, dark=None):
-    """72 小时高温预报面板（含 35/37/40℃ 国家预警阈值参考线）"""
+    """Scale to available temperatures. Reference lines must not stretch a winter curve."""
     from modules.nwp.presentation import numeric_series
     if dark is None:
         dark = _is_dark()
@@ -165,27 +166,40 @@ def _high_temp_72h_panel(hh, dark=None):
         x=hh["timestamp"], y=numeric_series(hh, "temperature"), mode="lines+markers",
         name="气温", line=dict(color=color_value("temp_color", dark), width=2), marker=dict(size=4),
     ))
-    fig.add_trace(go.Scatter(
-        x=hh["timestamp"], y=numeric_series(hh, "apparent_temperature"), mode="lines",
-        name="体感温度", line=dict(color="#e67e22", width=2),
-    ))
-    for thr, name, color in [(35, "高温黄 35℃", "#d69e2e"),
-                             (37, "高温橙 37℃", "#d96c3d"),
-                             (40, "高温红 40℃", "#c0392b")]:
-        fig.add_hline(y=thr, line_dash="dash", line_color=color,
-                      annotation_text=name, annotation_position="right")
+    if numeric_series(hh, "apparent_temperature").notna().any():
+        fig.add_trace(go.Scatter(
+            x=hh["timestamp"], y=numeric_series(hh, "apparent_temperature"), mode="lines",
+            name="体感温度", line=dict(color="#e67e22", width=2),
+        ))
+    fig.update_traces(hovertemplate="%{y:.1f} °C<extra>%{fullData.name}</extra>")
+    temps = numeric_series(hh, "temperature").dropna()
+    shown = pd.concat([temps, numeric_series(hh, "apparent_temperature")]).dropna()
+    if shown.empty:
+        return None
+    lo, high = float(shown.min()), float(shown.max())
+    margin = max(1.5, (high - lo) * .16)
+    refs = [(0, "冰点 0°C", "#3485c9"), (35, "35°C", "#b88310"),
+            (37, "37°C", "#d96c3d"), (40, "40°C", "#c0392b")]
+    for thr, name, color in refs:
+        if temps.empty or not temps.min() - margin <= thr <= temps.max() + margin:
+            continue
+        fig.add_hline(y=thr, line_dash="dash", line_color=color, line_width=1.4,
+                      annotation_text=name, annotation_position="right", layer="below")
+    fig.update_yaxes(range=[lo - margin, high + margin], zeroline=False,
+                     tickformat=".1f", hoverformat=".1f", automargin=True)
+    fig.update_xaxes(tickformat="%m/%d\n%H:%M", hoverformat="%m/%d %H:%M", nticks=5)
     fig.update_layout(
         title=dict(
-            text="未来 72 小时高温与体感温度",
+            text="未来 72 小时气温变化",
             y=0.01, x=0.5, xanchor="center", yanchor="bottom",
             font=dict(size=14),
         ),
-        xaxis_title="时间", yaxis_title="温度 (C)",
+        xaxis_title="北京时间", yaxis_title="温度 (°C)",
         hovermode="x unified", height=380,
         margin=dict(l=40, r=20, t=20, b=40),
         legend=dict(
-            x=0.01, y=0.98,
-            xanchor="left", yanchor="top",
+            orientation="h", x=0, y=1.02,
+            xanchor="left", yanchor="bottom",
             bgcolor=token_value("chart-tip-bg", dark),
             bordercolor="#475569" if dark else "#ddd", borderwidth=1,
         ),

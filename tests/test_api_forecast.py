@@ -4,12 +4,14 @@ from io import BytesIO
 import pandas as pd
 import pytest
 from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.testclient import TestClient
 
-from api import forecast
+from api import forecast, forecast_air as airq, weather_sources as sources
 from api.core import Session
-from modules.nwp.figures import _wind_rose_stats
+from modules.nwp.figures import _wind_rose_stats, _high_temp_72h_panel
+from modules.nwp.presentation import daily_forecasts, temperature_changes
 
 
 @pytest.fixture
@@ -27,8 +29,9 @@ def client():
 
 
 def _weather(session, url, params):
-    if "hourly" not in params:
-        return {"current": {"time": "2026-01-02T15:30", "temperature_2m": 21, "carbon_monoxide": 2200}}
+    if "current" in params:
+        return {"current": {"time": "2026-01-02T15:30", "temperature_2m": 21, "carbon_monoxide": 2200,
+                            "pm2_5": 60, "pm10": 90, "sulphur_dioxide": 5, "nitrogen_dioxide": 8, "ozone": 99}}
     days = params.get("forecast_days", 1)
     start = params.get("start_date", pd.Timestamp.now(tz="Asia/Shanghai").date())
     times = pd.date_range(start, periods=24 * days, freq="h")
@@ -50,8 +53,12 @@ def test_wall_and_quota(client, monkeypatch):
     assert client.post("/api/forecast", json={"city_id": "other"}).status_code == 400
     monkeypatch.setattr(forecast, "_fetch", _weather)
     wall = client.post("/api/weather", json={"update": True}).json()["cards"][0]
-    assert wall["temperature"] == "21°" and wall["landmark"]["id"] == "nanchang"
+    assert wall["temperature"] == "21.0°" and wall["landmark"]["id"] == "nanchang"
+    assert wall["aqi"] == "100" and wall["aqi_kind"] == "forecast"
     assert forecast._air_values({"carbon_monoxide": 2200})["co"] == pytest.approx(2.2)
+    with pytest.raises(ValueError):
+        forecast._wall_row({"current_units": {"carbon_monoxide": "mg/m³"},
+                            "current": {"pm2_5": 130}}, True)
     assert client.post("/api/weather/preferences", json={"visible": False}).json()["visible"] is False
     assert client.get("/api/weather").json()["cities"] == [city]
 
@@ -64,11 +71,17 @@ def test_query_history_verification_and_download(client, monkeypatch):
     assert result["summary"]["hours"] == 24 and result["horizon"]["present"] == 72
     assert "nan" not in result["analysis"]["summary"] and len(result["life"]) == 7
     assert all(result[k]["data"] for k in ("air", "wind", "heat"))
+    assert all("%{y:.1f} °C" in t["hovertemplate"] for t in result["heat"]["data"])
+    assert result["heat"]["layout"]["yaxis"]["tickformat"] == ".1f"
+    for axis in ("yaxis", "yaxis2"):
+        assert result["trend"]["figure"]["layout"][axis]["tickformat"] == ".1f"
+    assert "累计48.0 mm" in result["analysis"]["summary"]
     assert client.post("/api/forecast/trend", json={**token, "hours": 6, "probability": True}).json()["hours"] == 6
     assert client.post("/api/forecast", json={**data, "lat": 100}).status_code == 400
     csv = client.post("/api/forecast/download", json=token)
     assert len(pd.read_csv(BytesIO(csv.content))) == 24
-    second = client.post("/api/forecast", json={**data, "days": 3, "model": None}).json()
+    assert client.post("/api/forecast", json={**data, "model": None}).status_code == 400
+    second = client.post("/api/forecast", json={**data, "days": 3, "provider": "open_meteo"}).json()
     assert second["analysis"]["precision"]["temp_trend"]["diff_mean"] == 4
     assert client.post("/api/forecast/download", json=token).status_code == 409
     restore = client.post("/api/forecast/previous", json={"request_id": second["context"]["request_id"]})
@@ -101,3 +114,194 @@ def test_local_verification_pairs_files_without_an_online_result(client, monkeyp
     plots = client.post("/api/forecast/variable", json={"token": result["token"], "variable": "wind_speed"})
     assert plots.json()[1]["data"][1]["name"] == "本地预报"
     assert client.get("/api/forecast").json()["context"] is None
+
+
+def test_strict_gfs_fallback_and_independent_air(client, monkeypatch):
+    monkeypatch.setattr(forecast, "secret", lambda _: None)
+    calls = []
+
+    def fetch(session, url, params):
+        calls.append(url)
+        if url == forecast.WEATHER:
+            assert params["models"] == "ncep_gfs013"
+            # A 200 response with no numerical temperatures must trigger fallback.
+            data = _weather(session, url, params)
+            data["hourly"]["temperature_2m"] = [None] * len(data["hourly"]["time"])
+            return data
+        if url == forecast.AIR:
+            raise HTTPException(502, "空气质量接口超时。")
+        assert url == sources.DYNAMICAL
+        assert params["queries"][0]["dataProductId"] == "noaa-gfs-forecast"
+        init = pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=5)
+        leads = [*range(121), *range(123, 193, 3)]
+        run = {"initTime": init.isoformat(), "leadTimeHours": leads,
+               "validTimes": [(init + pd.Timedelta(hours=h)).isoformat() for h in leads],
+               "data": {k: [v] * len(leads) for k, v in zip(sources.UNITS, [20.1467, 65, 3, 4, .001], strict=True)}}
+        return {"results": [{"queryId": "0", "dataProduct": {"id": sources.PRODUCT},
+                             "point": {"selected": {"latitude": 40, "longitude": 116}},
+                             "variables": {k: {"unit": u} for k, u in sources.UNITS.items()}, "forecasts": [run]}]}
+
+    monkeypatch.setattr(forecast, "_fetch", fetch)
+    query = dict(lat=40., lon=116., days=7)
+    result = client.post("/api/forecast", json=query).json()
+    assert calls == [forecast.WEATHER, sources.DYNAMICAL, forecast.AIR]
+    ctx = result["context"]
+    assert ctx["provider"] == "dynamical" and ctx["model"] == "gfs"
+    assert result["air"] is None and result["horizon"]["present"] == 72
+    assert any("缺少天气码" in item["advice"] for item in result["life"])
+    response = client.post("/api/forecast/download", json={"request_id": ctx["request_id"]})
+    csv = pd.read_csv(BytesIO(response.content))
+    assert csv.forecast_source.eq(ctx["source"]).all() and csv.init_time_utc.notna().all()
+    assert csv.temperature.eq(20.1467).all() and result["summary"]["maximum"]["value"] == 20.1467
+    assert csv.wind_speed.eq(5).all()
+    assert csv.precipitation.dropna().iloc[-1] == pytest.approx(3.6)
+    assert csv.precipitation_3h.dropna().iloc[0] == pytest.approx(10.8)
+    assert csv.loc[csv.precipitation_3h.notna(), "precipitation"].isna().all()
+    assert len(result["daily"]) == 7
+    assert result["summary"]["three_count"] == csv.precipitation_3h.count()
+    assert result["summary"]["three_total"] == pytest.approx(csv.precipitation_3h.sum())
+    assert result["trend"]["native"]
+    changed = client.post("/api/forecast/trend", json=dict(request_id=ctx["request_id"], hours=6, native=False)).json()
+    assert not changed["native"] and not any("原生" in t["name"] for t in changed["figure"]["data"] if "name" in t)
+    assert changed["figure"]["layout"]["yaxis2"]["tickformat"] == ".1f"
+    assert result["daily"][0]["high"] == pytest.approx(20.1467)
+    assert client.post("/api/forecast", json=dict(query, provider="open_meteo")).status_code == 502
+    assert client.post("/api/forecast", json=dict(query, provider="7timer")).status_code == 400
+    assert client.get("/api/forecast").json()["context"]["request_id"] == ctx["request_id"]
+
+
+def test_last_midnight_is_optional_and_double_failure_preserves_result(client, monkeypatch):
+    def short(session, url, params):
+        assert url != sources.DYNAMICAL
+        if url == forecast.WEATHER and "hourly" in params:
+            assert params["forecast_days"] == 8
+            params = dict(params, forecast_days=7)
+        return _weather(session, url, params)
+
+    monkeypatch.setattr(forecast, "_fetch", short)
+    query = dict(lat=40., lon=116., days=7)
+    result = client.post("/api/forecast", json=query).json()
+    assert result["context"]["provider"] == "open_meteo"
+    assert result["daily"][-1]["rain_hours"] == 23
+    assert result["daily"][-1]["rain"] == 46
+    calls = []
+
+    def fail(session, url, params):
+        calls.append(url)
+        raise HTTPException(502, "上游超时。")
+
+    monkeypatch.setattr(forecast, "_fetch", fail)
+    resp = client.post("/api/forecast", json=dict(query, lat=35.))
+    assert resp.status_code == 502 and "两个 GFS 渠道均不可用" in resp.text
+    assert calls == [forecast.WEATHER, sources.DYNAMICAL]
+    assert client.get("/api/forecast").json()["context"]["request_id"] == result["context"]["request_id"]
+
+
+def test_site_limit_does_not_trigger_fallback(client, monkeypatch):
+    def limited(session, url, params):
+        assert url == forecast.WEATHER
+        raise HTTPException(429, "当日配额已用完。")
+    monkeypatch.setattr(forecast, "_fetch", limited)
+    assert client.post("/api/forecast", json=dict(lat=40., lon=116.)).status_code == 429
+
+
+def test_standalone_air_when_no_gfs_result(client, monkeypatch):
+    def air_only(session, url, params):
+        assert url == forecast.AIR
+        return _weather(session, url, params)
+    monkeypatch.setattr(forecast, "_fetch", air_only)
+    response = client.post("/api/forecast/air", json=dict(lat=39., lon=116., days=7)).json()
+    assert response["aq_standard"] == "HJ 633—2026"
+    assert response["air_info"]["count"] == 168 and response["air_info"]["source"] == airq.CAMS_NAME
+    assert response["air"]["data"][0]["name"] == "AQI 模式估算"
+    assert client.get("/api/forecast").json()["context"] is None
+    assert client.post("/api/forecast/air", json=dict(lat=95., lon=115.)).status_code == 400
+    assert client.post("/api/forecast/air", json=dict(lat=39., lon=116., days=20)).status_code == 400
+
+
+def test_wall_retries_only_the_missing_city(monkeypatch):
+    batch = [dict(zh="甲", lat=40., lon=116.), dict(zh="乙", lat=30., lon=115.)]
+    def fetch(session, url, params):
+        if url == forecast.WEATHER:
+            return [{"current": {"temperature_2m": 16}}, {}]
+        if url == sources.DYNAMICAL:
+            assert len(params["queries"]) == 1 and params["queries"][0]["location"]["latitude"] == 30.
+            raise HTTPException(502, "模拟中断")
+        assert url == sources.TIMER and params["lat"] == 30.
+        init = pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=3)
+        return {"product": "civil", "init": init.strftime("%Y%m%d%H"),
+                "dataseries": [{"timepoint": 3, "temp2m": 17, "weather": "clearday", "rh2m": "60%"}]}
+    monkeypatch.setattr(forecast, "_fetch", fetch)
+    found, _ = forecast._refresh_wall(None, batch, False)
+    first, last = [found[forecast.city_id(c)] for c in batch]
+    assert first["source"] == "Open-Meteo" and first["temp"] == 16
+    assert last["source"].startswith("7Timer!") and last["temp"] == 17 and last["wind"] is None
+
+
+def test_hourly_aqi_2026_rounding_thresholds_and_missing():
+    # HJ 633—2026, table 3. Standard reference concentrations are rounded before IAQI.
+    pollutants = dict(pm2_5=60, pm10=120, so2=500, no2=200, co=10, o3=200)
+    assert airq.estimate(pollutants)["aqi"] == 100
+    assert airq.estimate(dict(pollutants, pm2_5=60.5))["aqi"] == 100
+    raised = airq.estimate(dict(pollutants, pm2_5=60.6))
+    assert raised["aqi"] == 101 and raised["primary"] == "PM2.5"
+    assert airq.estimate(dict(pollutants, pm10=121))["aqi"] == 101
+    assert airq.estimate(dict(pollutants, co=10.1))["aqi"] == 101
+    assert airq.estimate(dict(pollutants, so2=850))["aqi"] == 200
+    assert airq.estimate(dict(pollutants, pm2_5=None))["aqi"] is None
+    assert airq.estimate(dict(pollutants, pm10=250, pm2_5=None))["aqi"] == 150
+
+
+def test_air_backup_forecast_then_observation(monkeypatch):
+    session = Session("test")
+    city = dict(zh="廊坊", lat=39.96, lon=116.79)
+    stamp = pd.Timestamp("2026-12-12T22:00:00+08:00")
+    sample = dict(coord=dict(lat=39.96, lon=116.79), list=[
+        dict(dt=int(stamp.timestamp()), main=dict(aqi=1),
+             components=dict(pm2_5=61, pm10=65, so2=12, no2=28, co=2010, o3=32))])
+    monkeypatch.setattr(forecast, "secret", lambda _: "fixture")
+    monkeypatch.setattr(forecast, "_fetch", lambda session, url, params: sample)
+    frame, info = forecast._backup_air(session, city, stamp, days=7)
+    assert frame.iloc[0].aqi == 101 and frame.iloc[0].co == pytest.approx(2.01)
+    assert info["kind"] == "forecast" and frame.iloc[0].timestamp.hour == 22
+    assert forecast._backup_air(session, city, stamp)[1]["aqi"] == 101
+    assert airq.openweather_frame(dict(sample, coord=[39.96, 116.79]), city, stamp).iloc[0].aqi == 101
+    with pytest.raises(ValueError):
+        airq.openweather_frame(dict(sample, coord=[39.96, 117.79]), city, stamp)
+    monkeypatch.setattr(forecast, "secret", lambda _: None)
+    monkeypatch.setattr(forecast, "_observations", {})
+    head = "date,hour,type,廊坊,北京\n".encode()
+    tail = b"20261212,21,AQI,88,39\n20261212,22,AQI,93,45\n"
+    monkeypatch.setattr(forecast, "_fetch", lambda s, u, p: (tail if p["tail"] else head, 206, "same"))
+    frame, obs = forecast._backup_air(session, city, stamp, days=7)
+    assert frame is None and obs["kind"] == "observed" and obs["aqi"] == 93
+    rows = airq.monitoring_rows(head, tail, stamp.date())
+    forecast._observations[stamp.date()] = (-1000, rows)
+
+    def timeout(*_):
+        raise HTTPException(502, "城市监测连接超时。")
+
+    monkeypatch.setattr(forecast, "_fetch", timeout)
+    _, previous = forecast._backup_air(session, city, stamp + pd.Timedelta(hours=1), days=7)
+    assert previous["aqi"] == 93 and "上次更新" in previous["source"]
+    assert airq.observed(rows, city, stamp + pd.Timedelta(hours=5)) is None
+    assert airq.observed(rows, city, stamp - pd.Timedelta(hours=2)) is None
+    assert airq.observed(rows, dict(city, zh="南昌"), stamp) is None
+
+
+def test_daily_native_rain_boundaries_and_cooling():
+    t = pd.to_datetime(["2026-12-12 22:00", "2026-12-12 23:00", "2026-12-13 00:00",
+                        "2026-12-13 03:00", "2026-12-13 22:00", "2026-12-14 01:00"])
+    data = pd.DataFrame(dict(timestamp=t, temperature=[-1, 0, -2, -3, -8, -15],
+                             precipitation=[1., 1., 2., None, None, None],
+                             precipitation_3h=[None, None, None, 3., 4., 9.]))
+    days = daily_forecasts(data.iloc[:-1], data)
+    assert days[0]["rain"] == 4 and days[0]["rain_hours"] == 3
+    assert days[1]["rain"] == 7 and days[1]["rain_hours"] == 6
+    delta = temperature_changes(data)
+    assert delta["drop"] == 7 and delta["pairs"] == 1
+    assert temperature_changes(data.iloc[:3])["drop"] is None
+    winter = _high_temp_72h_panel(data, False)
+    assert winter.layout.yaxis.range[1] < 10 and [s.y0 for s in winter.layout.shapes] == [0]
+    summer = _high_temp_72h_panel(data.assign(temperature=[28, 31, 35, 36, 38, 40]), False)
+    assert [s.y0 for s in summer.layout.shapes] == [35, 37, 40]
