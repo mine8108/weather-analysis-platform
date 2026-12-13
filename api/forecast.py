@@ -70,10 +70,21 @@ _model_meta = {}
 _lock = threading.Lock()
 
 
-def _failure(url, reason, started, *, code=0, wait=0):
+def _open_meteo_operation(url, params):
+    # Shared endpoints. Identify the request shape without logging any values.
+    if url == WEATHER:
+        if "daily" in params:
+            return "wall_weather"
+        return "forecast_current" if "current" in params else "forecast_hourly"
+    if url == AIR:
+        return "wall_air" if "current" in params else "forecast_air"
+    return {SEARCH: "geocoding", META: "model_metadata"}.get(url)
+
+
+def _failure(url, reason, started, *, response=None, params=None, wait=0):
     name = _NAMES[url]
-    LOG.warning("weather provider=%s status=%d category=%s elapsed_ms=%d",
-                name, code, reason, (time.monotonic() - started) * 1000)
+    code = response.status_code if response is not None else 0
+    elapsed = (time.monotonic() - started) * 1000
     message = ("请求受到上游限流" if code == 429 else "连接超时" if reason == "timeout"
                else f"服务返回 HTTP {code}" if code else "连接失败" if reason == "network"
                else "数据校验失败")
@@ -81,6 +92,12 @@ def _failure(url, reason, started, *, code=0, wait=0):
     if wait:
         with _lock:
             _cooldown[url] = (time.monotonic() + wait, detail)
+    # Set the original cooldown before inspecting the error stream, outside the lock.
+    extra = ""
+    if code == 429 and (operation := _open_meteo_operation(url, params)):
+        extra = f" operation={operation} cooldown_s={wait} {sources.open_meteo_429_fields(response)}"
+    LOG.warning("weather provider=%s status=%d category=%s elapsed_ms=%d%s",
+                name, code, reason, elapsed, extra)
     return HTTPException(502, detail)
 
 
@@ -115,7 +132,7 @@ def _fetch(session, url, params):
                 if r.status_code == 429:
                     retry = r.headers.get("Retry-After", "")
                     wait = min(3600, max(10, int(retry))) if retry.isdecimal() and len(retry) < 7 else 60
-                raise _failure(url, "http", started, code=r.status_code, wait=wait)
+                raise _failure(url, "http", started, response=r, params=params, wait=wait)
             raw = bytearray()
             for chunk in r.iter_content(65536):
                 raw.extend(chunk)

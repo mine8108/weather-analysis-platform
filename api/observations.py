@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from datetime import date
 import json
+import logging
 import math
 from pathlib import Path
 import secrets
+import time
 
 import numpy as np
 import pandas as pd
@@ -15,6 +17,7 @@ from starlette.exceptions import HTTPException
 from starlette.routing import Route
 
 from api.core import download, json_response, reserve_outbound
+from api.weather_sources import open_meteo_429_fields
 from config import FIELD_LABELS, STANDARD_FIELDS, FIELD_RANGES, FIELD_ALIASES, LIMIT_STANDARD_LABEL
 from modules import dataset, observation_io as files, warn_rules
 from modules.analysis_service import analyze_observations
@@ -155,10 +158,15 @@ def fetch_history(session, lat, lon, start, end, kind="weather"):
                   timezone="Asia/Shanghai", hourly=",".join(aq))
     if weather:
         params.update(wind_speed_unit="ms", hourly="temperature_2m,relative_humidity_2m,surface_pressure,wind_speed_10m,wind_direction_10m,cloud_cover,precipitation,weather_code")
+    started = time.monotonic()
     reserve_outbound(session)
     try:
         with requests.get(url, params=params, stream=True, timeout=(5, 30), allow_redirects=False) as resp:
             if resp.status_code != 200:
+                if resp.status_code == 429:
+                    logging.getLogger(__name__).warning(
+                        "weather provider=Open-Meteo status=429 category=http elapsed_ms=%d operation=history_%s %s",
+                        (time.monotonic() - started) * 1000, kind, open_meteo_429_fields(resp))
                 raise HTTPException(502, "数据源暂时不可用，请检查地点和日期后重试。")
             raw = bytearray()
             for chunk in resp.iter_content(65536):

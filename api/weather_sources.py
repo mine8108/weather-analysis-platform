@@ -1,4 +1,6 @@
-"""Adapters for independent public forecasts. All network/usage checks live in forecast._fetch."""
+"""Adapters for public weather sources. HTTP requests and quotas stay with the callers."""
+import json
+import re
 from datetime import datetime, timezone
 
 import numpy as np
@@ -15,6 +17,51 @@ UNITS = {"temperature_2m": "degree_Celsius", "relative_humidity_2m": "percent",
          "wind_u_10m": "m s-1", "wind_v_10m": "m s-1", "precipitation_surface": "kg m-2 s-1"}
 CLOUD = "total_cloud_cover_atmosphere"
 RAIN, SNOW = "categorical_rain_surface", "categorical_snow_surface"
+
+
+def _limit_reason(response):
+    """Inspect only a small error document. Never echo provider text or read errors."""
+    body = bytearray()
+    try:
+        for chunk in response.iter_content(2048):
+            if len(body) + len(chunk) >= 2048:
+                return None
+            body.extend(chunk)
+        data = json.loads(body)
+    except Exception:
+        # A broken stream or decoder must never replace the 429 or prevent fallback.
+        return None
+    reason = data.get("reason") if isinstance(data, dict) else None
+    if isinstance(reason, str):
+        reason = reason.strip().lower()
+        if reason.startswith("too many concurrent requests"):
+            return "concurrent"
+        for period in ("minutely", "hourly", "daily"):
+            if reason.startswith(period + " api request limit exceeded"):
+                return period
+    return None
+
+
+def open_meteo_429_fields(response):
+    """Only fixed labels and bounded numbers may enter the server log."""
+    stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+    def numeric(name, *, fractional=False):
+        value = response.headers.get(name, "")
+        pattern = r"[0-9]{1,10}(?:\.[0-9]{1,8})?" if fractional else r"[0-9]{1,10}"
+        return value if isinstance(value, str) and re.fullmatch(pattern, value) else "-"
+
+    window = numeric("X-RateLimit-Window")
+    reason = _limit_reason(response)
+    source = "body"
+    if not reason:
+        reason = {"60": "minutely", "3600": "hourly", "86400": "daily"}.get(window, "unknown")
+        source = "window" if reason != "unknown" else "unknown"
+    return (f"at={stamp} reason={reason} reason_source={source}"
+            f" retry_after_s={numeric('Retry-After')} window_s={window}"
+            f" limit={numeric('X-RateLimit-Limit', fractional=True)}"
+            f" remaining={numeric('X-RateLimit-Remaining', fractional=True)}"
+            f" reset_unix={numeric('X-RateLimit-Reset')}")
 
 
 def queries(cities, *, wall=False, days=7):

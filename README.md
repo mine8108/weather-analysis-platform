@@ -186,7 +186,7 @@ python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（当前共 **701** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
+其余用例用 pytest 运行全部（当前共 **717** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
@@ -266,6 +266,8 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 同一进程内，天气和空气质量分别按坐标合并正在进行的查询。重叠地点等待已有结果，其余地点按需组批。实际出站请求仍校验发起账户的配额。每个账户独立保存卡片数据，城市监测值依照各自地点重新匹配。失败后允许再次查询，仍遵守上游的限流等待时间。
 
 空气质量优先使用 Open-Meteo 提供的 CAMS 预报。在服务端环境变量或 Streamlit Secrets 顶层设置 `OPENWEATHER_AIR_KEY` 可启用 OpenWeather 备用预报。未配置时自动跳过该渠道。缺少有效预报时，若有匹配城市的近期监测值，页面单独显示监测城市和时间。
+
+排查 Open-Meteo 限流时，在服务端日志中查找含 `provider=Open-Meteo` 和 `status=429` 的行。每次上游拒绝记录一条，`at` 使用 UTC，`operation` 标明请求用途。`reason` 区分分钟、小时、日配额和并发限制，`reason_source` 标明依据是响应正文分类还是限额窗口推断，无法判断时为 `unknown`。`retry_after_s` 是上游建议等待秒数，`cooldown_s` 是预报服务实际采用的等待秒数。可用时记录窗口秒数、额度、剩余额度和重置时间戳，缺失的数值用 `-` 表示。不记录请求参数、账号、地址或响应原文。一次 429 无法单独证明共享出口上的其他应用用尽了额度。
 
 **读图解析默认使用 Qwen3.8 Flash**，可选 GPT-6.1 Terra xhigh 与 Sol high 专业增强。Qwen使用 `QWEN_VISION_API_KEY`，也可复用本机的 `BASELINE_VISION_API_KEY` 或原Qwen的 `LLM_VISION_*` 配置；两个OpenAI选项使用独立的 `OPENAI_API_KEY`，不会混用密钥。支持进程环境变量、Streamlit Secrets与被Git忽略的 `.env.local`。Qwen流式接收，OpenAI后台任务只创建一次，自动查看进度180秒后可手动取回。切换模型与报告导出不会重新生成。三种模型的生成上限均为32768，并受本次预留预算约束；正文800至2000字。
 
