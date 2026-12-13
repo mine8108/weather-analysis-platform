@@ -92,8 +92,9 @@ export function showForecastScene(root, data, index = -1) {
   });
 }
 
-let view, request, openManager = false;
+let view, request, dayTimer, openManager = false;
 const live = w => w && view === w && w.root.isConnected && state.user?.id === w.owner;
+const dayEnd = day => Date.parse(`${day}T00:00:00+08:00`) + 86400000;
 export function takeForecast() {
   const result = request?.owner === state.user?.id ? request : null;
   request = null;
@@ -118,7 +119,19 @@ function feedback(w, message) {
   else toast(message,'error');
 }
 function sourceText(c) {
-  return c.loaded ? `${c.source} · ${stamp(c.valid_at) || '时次暂缺'}${c.stale?' · 上次更新':''}` : '暂无天气数据';
+  const source = c.source === 'Open-Meteo' ? 'Open-Meteo · GFS' : c.source;
+  return c.loaded ? `${source} · ${stamp(c.valid_at) || '时次暂缺'}${c.stale?' · 上次更新':''}` : '暂无天气数据';
+}
+function temperatureRange(c) {
+  const r = c.temperature_range;
+  if (!r || !Number.isFinite(r.low) || !Number.isFinite(r.high)) {
+    return {label:'', reading:c.loaded ? '温度范围暂缺' : '—', detail:c.loaded ? '温度范围暂缺，预报时次不完整' : ''};
+  }
+  const today = r.period === 'today';
+  const label = today ? (Date.now() >= dayEnd(r.first) ? r.first.slice(5) : '今日') : '未来24小时';
+  const reading = `${value(r.low,'°')} / ${value(r.high,'°')}`;
+  const windowText = today ? `${r.first} 全天` : `${stamp(r.first)} 起，${r.step === 3 ? '每3小时一次' : '逐小时'}`;
+  return {label, reading, detail:`${label}最低 / 最高 ${reading}（${windowText}）`};
 }
 function airText(c) {
   if (c.aqi === '—') return '空气质量暂无数据';
@@ -127,16 +140,16 @@ function airText(c) {
     c.aqi_partial && '部分污染物缺测', c.aqi_stale && '上次更新'].filter(Boolean).join(' · ');
 }
 function cardHtml(c, i, loading) {
-  const [hi, lo] = c.high_low.split(' / ');
+  const range = temperatureRange(c);
   const stateText = c.loaded ? c.condition : loading ? '更新中' : state.offline ? '离线' : '暂无数据';
   const bottom = landmark(c.art) || `<span>${icon('drop',17)}湿度 ${esc(c.humidity)}</span>`;
-  const details = `${c.name} · ${c.temperature} ${stateText} · ${sourceText(c)}`;
+  const details = [c.name, `${c.temperature} ${stateText}`, range.detail, sourceText(c)].filter(Boolean).join(' · ');
   return `<li class="cw-card ${sceneClass(c.art)}" data-id="${c.id}">
     <button class="cw-main" data-act="card" data-i="${i}" aria-label="${esc(details)}，天气详情和数值预报">
       ${panorama(c.art)}<span class="cw-copy">
       <strong title="${esc(c.name)}">${esc(c.name)}</strong>
       <span class="cw-reading"><b>${temp(c.temperature)}</b><span>${esc(stateText)}</span></span>
-      <span class="cw-range">${temp(lo)} / ${temp(hi)}</span>
+      <span class="cw-range" title="${esc(range.detail)}">${range.label ? `<small>${range.label}</small>` : ''}${esc(range.reading)}</span>
       <span class="cw-bottom" data-humidity="${esc(c.humidity)}">${bottom}</span></span>
       ${c.stale?'<span class="cw-stale">上次更新</span>':''}</button>
     <button class="cw-star" data-act="remove" data-i="${i}" title="取消关注${esc(c.name)}" aria-label="取消关注${esc(c.name)}">${icon('star',21)}</button>
@@ -145,6 +158,12 @@ function cardHtml(c, i, loading) {
 function paint(w) {
   if (!live(w)) return;
   const {cities, cards, maximum, visible, suggestions = [], message} = w.info;
+  // A page left open across Beijing midnight must not keep yesterday's "今日".
+  clearTimeout(dayTimer);
+  const remaining = dayEnd(w.info.today) - Date.now();
+  if (visible && cities.length && !state.offline && remaining > 0) {
+    dayTimer = setTimeout(() => update(w), remaining + 1000);
+  }
   const n = cities.length, label = visible ? '隐藏天气墙' : '显示天气墙';
   by(w.root,'[data-bar]').innerHTML = `<div class="cw-actions"><h2>我的关注 <span>${n} / ${maximum}</span></h2>
     ${n && n < maximum?`<button class="cw-plain" data-act="directory">${icon('plus',17)}添加城市</button>`:''}</div>
@@ -184,8 +203,8 @@ function paint(w) {
   nodes.forEach((el,i) => { if (list.children[i] !== el) list.insertBefore(el,list.children[i] || null); });
   while (list.children.length > nodes.length) list.lastElementChild.remove();
   sources.innerHTML = `<summary>数据来源与有效时间</summary>
-    ${cards.map(c => `<div><b>${esc(c.name)}</b><span>${esc(sourceText(c))}</span><span>${esc(airText(c))}</span></div>`).join('')}
-    <p>时间均为北京时间。卡片显示模式气温、最低与最高温。图景仅示意天气类型。</p>`;
+    ${cards.map(c => `<div><b>${esc(c.name)}</b><span>${esc(sourceText(c))}<br>${esc(temperatureRange(c).detail)}</span><span>${esc(airText(c))}</span></div>`).join('')}
+    <p>均为北京时间。优先显示今日最低和最高气温，全天资料不足时改用未来24小时的预报时次。图景仅作示意。手动刷新会复用近5分钟的数据。</p>`;
 }
 
 const clean = text => (text || '').normalize('NFKC').toLowerCase().replace(/[\s\-’'·]/g,'').replace(/特别行政区$|市$/,'');
@@ -372,6 +391,7 @@ function details(w,i) {
   w.chosen={...city,id:c.id};
   modal(w,c.name,`<p class="muted">${esc([area(city),coords(city)].filter(Boolean).join(' · '))}</p>
     <div class="cw-live"><strong>${esc(c.temperature)}　${esc(c.condition)}</strong>
+      <p>${esc(temperatureRange(c).detail)}</p>
       <p>湿度 ${esc(c.humidity)}　风速 ${esc(c.wind)}</p>
       <p>${esc(sourceText(c))} · 北京时间</p><p>${esc(airText(c))}</p></div>
     ${state.offline?'<p>登录后可获取在线预报。</p>':`<fieldset class="cw-days"><legend>数值预报时段</legend>
@@ -490,7 +510,8 @@ async function action(w, el) {
   }
 }
 document.addEventListener('visibilitychange',()=>{
-  if (!document.hidden && live(view) && !view.dialog.open && Date.now()-view.checkedAt>=600000) update(view);
+  if (document.hidden || !live(view) || !view.info) return;
+  if (Date.now() >= dayEnd(view.info.today) || (!view.dialog.open && Date.now()-view.checkedAt>=900000)) update(view);
 });
 export async function renderWeather(root) {
   const old=view?.owner===state.user.id?view:null;

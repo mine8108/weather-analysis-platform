@@ -240,6 +240,78 @@ def test_wall_retries_only_the_missing_city(monkeypatch):
     assert last["source"].startswith("7Timer!") and last["temp"] == 17 and last["wind"] is None
 
 
+def test_wall_ranges_require_a_complete_beijing_day_or_forward_window():
+    as_of = pd.Timestamp("2026-12-13T13:49Z")  # 21:49 Beijing
+    times = pd.date_range("2026-12-12T16:00Z", periods=48, freq="h")
+    hourly = dict(time=times.tolist(), temperature_2m=list(range(-10, 38)))
+    daily = dict(time=["2026-12-12", "2026-12-13"], temperature_2m_min=[-12, 0], temperature_2m_max=[5, 14])
+    row = dict(current={"temperature_2m": 11}, daily=daily, hourly=hourly)
+    today = forecast._wall_row(row, False, as_of)
+    assert (today["range_period"], today["t_min"], today["t_max"]) == ("today", 0, 14)
+    daily["temperature_2m_min"][1] = None
+    full = forecast._wall_row(row, False, as_of)
+    assert (full["range_period"], full["t_min"], full["t_max"]) == ("today", -10, 13)
+    hourly["temperature_2m"][2] = None
+    ahead = forecast._wall_row(row, False, as_of)
+    assert (ahead["range_period"], ahead["t_min"], ahead["t_max"]) == ("next24", 12, 35)
+    hourly["temperature_2m"][30] = None
+    assert "range_period" not in forecast._wall_row(row, False, as_of)
+    coarse = sources.wall_temperatures(dict(time=times[23:47:3].tolist(), temperature_2m=list(range(8))),
+                                        as_of, step=3)
+    assert coarse["range_period"] == "next24" and coarse["trend"]["step"] == 3
+    assert coarse["trend"]["first"] == "2026-12-13T23:00" and coarse["t_max"] == 7
+
+
+def test_wall_limited_primary_keeps_gfs_range_and_precipitation_art(monkeypatch):
+    from datetime import datetime
+    from collections import OrderedDict
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 13, 21, 49, tzinfo=forecast.BEIJING).astimezone(tz)
+
+    monkeypatch.setattr(forecast, "datetime", Clock)
+    monkeypatch.setattr(forecast, "_wall_cache", OrderedDict())
+    city = dict(zh="上海", lat=31.23, lon=121.47)
+    session = Session("wall", client=object(), state={"metadata": {"cities": [city]}})
+    init = pd.Timestamp("2026-12-13T06:00Z")
+    times = pd.date_range(init, periods=49, freq="h")
+    data = {key: [v]*49 for key, v in zip(sources.UNITS, [11, 84, 3, 4, .001], strict=True)}
+    data.update({sources.RAIN: [1]*49, sources.SNOW: [0]*49})
+    data["temperature_2m"][8:10] = [7, 12]
+    run = dict(initTime=init.isoformat(), leadTimeHours=list(range(49)), validTimes=times.astype(str).tolist(), data=data)
+    row = dict(queryId="0", dataProduct={"id": sources.PRODUCT}, forecasts=[run],
+               point={"selected": {"latitude": 31.25, "longitude": 121.5}},
+               variables={k: {"unit": u} for k, u in {**sources.UNITS, sources.RAIN: "1", sources.SNOW: "1"}.items()})
+    calls = []
+
+    def fetch(session, url, params):
+        calls.append(url)
+        if url == forecast.WEATHER:
+            raise HTTPException(502, "Open-Meteo 请求受到上游限流。")
+        if url == forecast.AIR:
+            return _weather(session, url, params)
+        assert url == sources.DYNAMICAL and sources.RAIN in params["queries"][0]["variables"]
+        return {"results": [row]}
+
+    monkeypatch.setattr(forecast, "_fetch", fetch)
+    card = forecast._wall(session, update=True)["cards"][0]
+    assert card["source"] == "Dynamical · GFS" and card["condition"] == "有降水"
+    assert card["art"]["image"]["key"] == "shanghai-rain" and card["art"]["night"]
+    assert card["temperature_range"] == dict(period="next24", first="2026-12-13T22:00", step=1, low=7, high=12)
+    assert forecast._wall(session, update=True, force=True)["cards"][0] == card
+    assert calls == [forecast.WEATHER, sources.DYNAMICAL, forecast.AIR]
+    data[sources.SNOW][7] = 1
+    mixed = sources.dynamical_weather(row, city, Clock.now(forecast.BEIJING))
+    assert mixed["code"] is None and mixed["precipitation_art"] == "overcast"
+    assert sources.RAIN not in sources.queries([city])["queries"][0]["variables"]
+    key = forecast.city_id(city)
+    session.state["wall_weather"][key][1]["wall_date"] = "2026-12-12"
+    stale = forecast._wall(session, update=False)["cards"][0]
+    assert stale["stale"] and stale["temperature_range"] is None
+
+
 def test_hourly_aqi_2026_rounding_thresholds_and_missing():
     # HJ 633—2026, table 3. Standard reference concentrations are rounded before IAQI.
     pollutants = dict(pm2_5=60, pm10=120, so2=500, no2=200, co=10, o3=200)

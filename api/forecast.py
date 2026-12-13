@@ -239,7 +239,7 @@ def _check_cams_units(data, interval):
             raise ValueError
 
 
-def _wall_row(row, air):
+def _wall_row(row, air, as_of=None):
     cur = row.get("current") or {}
     if air:
         _check_cams_units(row, "current")
@@ -250,13 +250,12 @@ def _wall_row(row, air):
     temp = number(cur.get("temperature_2m"))
     if temp is None or not -100 <= temp <= 65:
         raise ValueError
-    daily = row.get("daily") or {}
+    temps = sources.wall_temperatures(row.get("hourly"), as_of or datetime.now(BEIJING), daily=row.get("daily"))
     return {"source": "Open-Meteo", "temp": cur.get("temperature_2m"), "humidity": cur.get("relative_humidity_2m"),
             "wind": cur.get("wind_speed_10m"), "code": cur.get("weather_code"),
             "is_day": cur.get("is_day", 1), "valid_at": cur.get("time"),
             "timezone": row.get("timezone"), "fetched_at": datetime.now(timezone.utc).isoformat(),
-            "t_max": (daily.get("temperature_2m_max") or [None])[0],
-            "t_min": (daily.get("temperature_2m_min") or [None])[0]}
+            **temps}
 
 
 def _batch_wall(session, batch, air, dynamic=False):
@@ -284,9 +283,7 @@ def _batch_wall(session, batch, air, dynamic=False):
     as_of = datetime.now(BEIJING)
     for city, row in zip(batch, rows):
         try:
-            wx = sources.dynamical_weather(row, city, as_of) if dynamic else _wall_row(row, air)
-            if not air and not dynamic:
-                wx["trend"] = sources.wall_trend(row.get("hourly"), as_of)
+            wx = sources.dynamical_weather(row, city, as_of) if dynamic else _wall_row(row, air, as_of)
             found[city_id(city)] = wx
         except _BAD_ROW:
             LOG.warning("weather provider=%s category=invalid_city", _NAMES[url])
@@ -421,6 +418,15 @@ def _refresh_wall(session, batch, air):
     return found, failures
 
 
+def _wall_fresh(entry, now, ttl, force):
+    # Manual checks still reuse very recent results across sessions. Never reuse
+    # yesterday's temperature range as today's, even within the refresh interval.
+    if not entry or now - entry[0] >= (min(300, ttl) if force else ttl):
+        return False
+    day = entry[1].get("wall_date")
+    return not day or day == datetime.now(BEIJING).date().isoformat()
+
+
 def _shared_refresh(session, batch, air, name, ttl, force, started):
     """Join concurrent misses per coordinate. Never hold the cache lock during I/O."""
     owned, joined, entries, failures = {}, {}, {}, []
@@ -428,7 +434,7 @@ def _shared_refresh(session, batch, air, name, ttl, force, started):
         for city in batch:
             key = city_id(city)
             cached = _wall_cache.get((name, key))
-            if cached and (cached[0] >= started or (not force and started - cached[0] < ttl)):
+            if _wall_fresh(cached, started, ttl, force):
                 entries[key] = cached
             elif (name, key) in _wall_inflight:
                 joined[key] = _wall_inflight[name, key]
@@ -484,7 +490,7 @@ def _wall(session, *, update, force=False):
     data, notices = {}, []
     now = time.monotonic()
     share = visible and not session.offline and session.client is not None
-    for air, name, ttl in ((False, "weather", 600), (True, "air", 1800)):
+    for air, name, ttl in ((False, "weather", 900), (True, "air", 1800)):
         # Only share coordinate-keyed public forecasts, never user metadata or favourite lists.
         cache = session.state.get("wall_" + name, {}).copy()
         if share:
@@ -498,7 +504,7 @@ def _wall(session, *, update, force=False):
                       (v[1].get("city") == airq.city_name(selected[k]) and now - v[0] < 600
                        and datetime.now(BEIJING).replace(tzinfo=None)
                        - datetime.fromisoformat(v[1]["valid_at"]) <= timedelta(hours=4)))}
-        pending = [i for i in ids if force or i not in cache or now - cache[i][0] >= ttl]
+        pending = [i for i in ids if not _wall_fresh(cache.get(i), now, ttl, force)]
         found = {}
         if pending and visible and update:
             batch = [c for c in cities if city_id(c) in pending]
@@ -514,14 +520,25 @@ def _wall(session, *, update, force=False):
                                + (failures[-1] if failures else "未返回有效数值。"))
         session.state["wall_" + name] = cache
         data[name] = {k: dict(v[1], stale=k in pending and k not in found) for k, v in cache.items()}
+    today = datetime.now(BEIJING).date().isoformat()
+    for wx in data["weather"].values():
+        if wx.get("wall_date", today) != today:
+            wx.update(t_min=None, t_max=None, range_period=None, stale=True)
     cards = build_cards(cities, data["weather"], data["air"], active_city=active)
     for city, card in zip(cities, cards, strict=True):
         wx = data["weather"].get(card["id"], {})
         # On first load, avoid downloading an expired scene just before the fresh one.
         show = visible and card["loaded"] and (update or not card["stale"])
-        card["art"] = scene_for(city, wx.get("code"), card["is_day"]) if show else None
+        card["art"] = scene_for(city, wx.get("code"), card["is_day"],
+                                precipitation=wx.get("precipitation_art")) if show else None
+        card["temperature_range"] = None
+        if wx.get("range_period"):
+            trend = wx.get("trend") if wx["range_period"] == "next24" else None
+            card["temperature_range"] = dict(period=wx["range_period"], low=wx["t_min"], high=wx["t_max"],
+                                             first=trend["first"] if trend else today,
+                                             step=trend["step"] if trend else 1)
     return {"visible": visible, "cities": cities, "maximum": MAX_CITIES, "cards": cards,
-            "message": " ".join(notices), "today": datetime.now(BEIJING).date().isoformat()}
+            "message": " ".join(notices), "today": today}
 
 
 def _hourly(data, mapping):

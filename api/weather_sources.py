@@ -14,10 +14,13 @@ PRODUCT = "noaa-gfs-forecast"
 UNITS = {"temperature_2m": "degree_Celsius", "relative_humidity_2m": "percent",
          "wind_u_10m": "m s-1", "wind_v_10m": "m s-1", "precipitation_surface": "kg m-2 s-1"}
 CLOUD = "total_cloud_cover_atmosphere"
+RAIN, SNOW = "categorical_rain_surface", "categorical_snow_surface"
 
 
 def queries(cities, *, wall=False, days=7):
     variables = [*UNITS, CLOUD]
+    if wall:
+        variables.extend((RAIN, SNOW))
     return {"queries": [
         {"queryId": str(i), "dataProductId": PRODUCT, "initTime": "latest",
          "location": {"latitude": round(c["lat"], 4), "longitude": round(c["lon"], 4)},
@@ -101,29 +104,65 @@ def _snapshot(temp, humidity, wind, code, day, stamp, source):
                 fetched_at=datetime.now(timezone.utc).isoformat(), source=source)
 
 
-def wall_trend(hourly, as_of, step=1):
-    """Never fill missing data or interpolate a coarser forecast on a card."""
+def _wall_points(hourly):
+    """Keep distinct, valid native samples in Beijing time."""
     if not isinstance(hourly, dict):
-        return None
+        return {}
     times, values = hourly.get("time"), hourly.get("temperature_2m")
     if not isinstance(times, list) or not isinstance(values, list) or len(times) != len(values):
-        return None
-    start = beijing_time(as_of).ceil("h")
+        return {}
+    lookup = {}
     try:
-        lookup = {beijing_time(t): number(v) for t, v in zip(times, values) if t is not None}
+        for t, v in zip(times, values):
+            stamp, temp = beijing_time(t), number(v)
+            if stamp in lookup or stamp != stamp.floor("h"):
+                return {}
+            lookup[stamp] = temp if temp is not None and -100 <= temp <= 65 else None
     except (TypeError, ValueError, OverflowError):
-        return None
-    selected = [t for t in sorted(lookup) if start <= t < start + pd.Timedelta(hours=24)]
-    if not selected:
-        return None
-    first = selected[0] if step == 3 else start
-    if first - start >= pd.Timedelta(hours=step):
-        return None
-    points = [lookup.get(first + pd.Timedelta(hours=i)) for i in range(0, 24, step)]
-    points = [v if v is not None and -100 <= v <= 65 else None for v in points]
-    if sum(v is not None for v in points) < len(points) // 2:
-        return None
-    return dict(first=first.isoformat(timespec="minutes"), step=step, values=points)
+        return {}
+    return lookup
+
+
+def wall_temperatures(hourly, as_of, *, daily=None, step=1):
+    """Prefer the Beijing calendar day. Never turn a partial day into a daily range."""
+    now = beijing_time(as_of)
+    today, start = now.normalize(), now.ceil("h")
+    date = today.date().isoformat()
+    result = dict(wall_date=date, trend=None)
+    lookup = _wall_points(hourly)
+    # A three-hourly product need not start at the next clock hour.
+    first = min((t for t in lookup if t >= start), default=start) if step == 3 else start
+    ahead = [lookup.get(first + pd.Timedelta(hours=i)) for i in range(0, 24, step)]
+    if first - start < pd.Timedelta(hours=step) and ahead.count(None) <= len(ahead) // 2:
+        result["trend"] = dict(first=first.isoformat(timespec="minutes"), step=step, values=ahead)
+
+    if isinstance(daily, dict) and isinstance(daily.get("time"), list) and date in daily["time"]:
+        i = daily["time"].index(date)
+        low, high = daily.get("temperature_2m_min"), daily.get("temperature_2m_max")
+        if isinstance(low, list) and isinstance(high, list) and i < min(len(low), len(high)):
+            lo, hi = number(low[i]), number(high[i])
+            if lo is not None and hi is not None and -100 <= lo <= hi <= 65:
+                return dict(result, t_min=lo, t_max=hi, range_period="today")
+
+    hours = [lookup.get(today + pd.Timedelta(hours=i)) for i in range(24)]
+    if step == 1 and None not in hours:
+        return dict(result, t_min=min(hours), t_max=max(hours), range_period="today")
+    if result["trend"] and None not in ahead:
+        return dict(result, t_min=min(ahead), t_max=max(ahead), range_period="next24")
+    return result
+
+
+def _precipitation_art(row, index):
+    """Phase flags describe a model interval. Use them only for the illustration."""
+    def flag(key):
+        field = row["variables"].get(key)
+        values = row["forecasts"][0]["data"].get(key)
+        if (isinstance(field, dict) and field.get("unit") == "1"
+                and isinstance(values, list) and len(values) == len(row["forecasts"][0]["validTimes"])):
+            return number(values[index])
+
+    flags = flag(RAIN), flag(SNOW)
+    return {(1, 0): "rain", (0, 1): "snow"}.get(flags, "overcast")
 
 
 def dynamical_weather(row, city, as_of):
@@ -137,15 +176,15 @@ def dynamical_weather(row, city, as_of):
     code = None
     if clouds is not None and 0 <= clouds <= 100:
         code = 0 if clouds < 10 else 1 if clouds < 30 else 2 if clouds < 80 else 3
-    # No precipitation type or WMO code in this product. Avoid inferring snow/rain from 2 m temperature.
     day = 6 <= (now.hour - 8 + city["lon"] / 15) % 24 < 18
     result = _snapshot(rec.temperature, number(rec.humidity), number(rec.wind_speed), code,
                        day, rec.timestamp, "Dynamical · GFS")
-    result["trend"] = wall_trend({"time": frame.timestamp.tolist(),
-                                  "temperature_2m": frame.temperature.tolist()}, as_of)
+    result.update(wall_temperatures({"time": frame.timestamp.tolist(),
+                                     "temperature_2m": frame.temperature.tolist()}, as_of))
     result["condition"] = "有降水" if rain is not None and rain >= .1 else "模式预报"
     if result["condition"] == "有降水":
         result["code"] = None
+        result["precipitation_art"] = _precipitation_art(row, rec.name)
     elif code is not None:
         result.pop("condition")
     return result
@@ -174,6 +213,6 @@ def timer_weather(data, as_of):
     code = _TIMER_CODES.get(weather.removesuffix("night").removesuffix("day"))
     result = _snapshot(temp, humidity if humidity is not None and 0 <= humidity <= 100 else None,
                        None, code, not weather.endswith("night"), stamp, "7Timer! · 3 小时预报")
-    result["trend"] = wall_trend({"time": [t for t, _ in choices],
-                                  "temperature_2m": [r.get("temp2m") for _, r in choices]}, as_of, step=3)
+    result.update(wall_temperatures({"time": [t for t, _ in choices],
+                                     "temperature_2m": [r.get("temp2m") for _, r in choices]}, as_of, step=3))
     return result

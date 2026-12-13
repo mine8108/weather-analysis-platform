@@ -38,12 +38,15 @@ def illustrations():
     return json.loads((DATA / "scenes.json").read_text(encoding="utf-8"))
 
 
-def scene_for(city, code, is_day, *, large=False):
+def scene_for(city, code, is_day, *, large=False, precipitation=None):
     """Return one image plus a same-condition fallback. Unknown weather has no picture."""
     value = number(code)
-    if value not in WEATHER_LABELS:
+    if value in WEATHER_LABELS:
+        weather = weather_scene(value)
+    elif precipitation in ("rain", "snow", "overcast"):
+        weather = precipitation
+    else:
         return None
-    weather = weather_scene(value)
     kind = _KINDS[weather]
     generic = "sky-" + ("night" if not is_day and kind == "clear" else kind)
     catalog = illustrations()

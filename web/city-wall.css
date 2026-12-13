@@ -130,6 +130,7 @@
 .cw-reading{font-size:clamp(16px,4.35cqw,23px);display:flex;align-items:center;gap:2.65cqw;font-weight:540;margin-top:1.2cqw}
 .cw-reading b{font:410 clamp(36px,10.6cqw,59px)/1 "Segoe UI",sans-serif;letter-spacing:-.055em;white-space:nowrap}
 .cw-range{font-size:clamp(15px,4.08cqw,22px);font-weight:490;white-space:nowrap}
+.cw-range small{color:inherit;font-size:.84em;margin-right:.55em}
 .cw-bottom{margin-top:1.55cqw;font-size:clamp(13px,3.64cqw,19px);font-weight:520}
 .cw-bottom>span{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .cw-bottom .cw-icon{width:1.05em}
@@ -147,6 +148,7 @@
 .cw-compact strong{font-size:clamp(16px,4.7cqw,24px);max-width:100%}
 .cw-compact .cw-reading b{font-size:clamp(22px,6.5cqw,34px)}
 .cw-compact .cw-bottom,.cw-compact .cw-range{font-size:clamp(12px,3.45cqw,16px);margin:0}
+.cw-compact .cw-range small{display:block;font-size:1em;margin:0 0 2px}
 .cw-compact .cw-main::before{background:linear-gradient(90deg,#e9f5fff7 8%,#edf7ffdb 47%,#e3f1ff47 75%,transparent 93%)}
 .cw-compact .is-night .cw-main::before{background:linear-gradient(90deg,#102454ee 8%,#102454cd 47%,#10245438 75%,transparent 93%)}
 .cw-compact .cw-card .cw-star{top:50%;transform:translateY(-50%);right:3%}

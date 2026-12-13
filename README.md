@@ -186,7 +186,7 @@ python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（当前共 **698** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
+其余用例用 pytest 运行全部（当前共 **700** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
@@ -260,6 +260,8 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 4. 点击 **Deploy**，约 1–2 分钟后获得公开访问链接。
 
 线上部署需配置 `SUPABASE_URL`、`SUPABASE_ANON_KEY`、`SUPABASE_SERVICE_ROLE_KEY` 和 `ADMIN_PASSWORD`。用户登录后才能查询天气与预报。
+
+天气墙按坐标批量查询，天气缓存 15 分钟，空气质量预报缓存 30 分钟。手动刷新复用近 5 分钟的结果。卡片按最低温、最高温排列，优先采用北京时间当日的逐日数据或完整的 24 个整点。全天资料不足时，标明“未来24小时”，取同一来源的 24 个逐小时或 8 个三小时预报值。所需时次不完整时提示暂缺。Dynamical 的雨雪分类仅用于选择图景，混合或不明相态使用阴天图。
 
 空气质量优先使用 Open-Meteo 提供的 CAMS 预报。在服务端环境变量或 Streamlit Secrets 顶层设置 `OPENWEATHER_AIR_KEY` 可启用 OpenWeather 备用预报。未配置时自动跳过该渠道。缺少有效预报时，若有匹配城市的近期监测值，页面单独显示监测城市和时间。
 
