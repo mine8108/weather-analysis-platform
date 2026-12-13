@@ -2,6 +2,7 @@
 :root{
   --bg:#fff;--text:#0c2040;--panel:#fff;--muted:#465d7c;--accent:#075eda;
   --line:#d6e2ef;--rim:var(--line);--glass:#f4f8fe;--cw-border:#9aafc9;
+  --cw-fine-rain:none;--cw-close-rain:none;
   --cw-top:#d8edff;--cw-mid:#e4f1fc;--cw-low:#deedf9;--cw-ink:#091e39;--cw-air:#e8f4fe;
 }
 :root[data-theme="dark"]{
