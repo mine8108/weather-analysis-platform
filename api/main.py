@@ -156,7 +156,8 @@ async def guard(request, call_next):
     if request.url.path.startswith("/api/") and request.url.path != "/api/plotly.js":
         result.headers["Cache-Control"] = "no-store"
     elif result.status_code in (200, 206, 304) and VERSIONED_ART.fullmatch(request.url.path):
-        result.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        # Keep preset AVIF and WebP quality through intermediary caches.
+        result.headers["Cache-Control"] = "public, max-age=31536000, immutable, no-transform"
         result.headers["Content-Type"] = "image/avif" if request.url.path.endswith(".avif") else "image/webp"
     elif (request.url.path.startswith("/web/") and request.url.path.endswith((".css", ".js"))) or (
             request.url.path == "/weather-ui/weather.js"):

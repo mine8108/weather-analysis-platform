@@ -1,5 +1,6 @@
 streamlit==1.66.1
 httpx==0.28.1
+# Starlette 直接分发天气墙与预报页的昼夜插画，沿用预先编码的 AVIF 和 WebP，无需安装运行时转码器。
 starlette==1.8.0
 uvicorn==0.54.0
 python-multipart==0.0.32

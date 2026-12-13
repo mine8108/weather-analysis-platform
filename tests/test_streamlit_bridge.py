@@ -35,7 +35,8 @@ def test_cloud_mount_preserves_auth_and_same_origin(monkeypatch):
         for field, mime in (("avif", "image/avif"), ("src", "image/webp")):
             res = browser.get("/workbench/" + image[field])
             assert res.status_code == 200 and res.headers["content-type"] == mime
-            assert "immutable" in res.headers["cache-control"] and 0 < len(res.content) <= 85 * 1024
+            directives = {item.strip() for item in res.headers["cache-control"].split(",")}
+            assert {"immutable", "no-transform"} <= directives and 0 < len(res.content) <= 85 * 1024
         assert browser.get("/workbench/api/manual").status_code == 404
         start = {"path": "/api/session", "method": "GET"}
         assert not browser.post(RPC, json=start).json()["data"]["previewEnabled"]
