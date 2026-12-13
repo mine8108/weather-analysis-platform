@@ -4,6 +4,6 @@
 
 2026 年 12 月 13 日核对目录。地级市名称与代码取自 [modood 中国行政区划数据](https://github.com/modood/Administrative-divisions-of-China/blob/master/dist/cities.json) 中 293 条市级记录，另保留四个直辖市、香港、澳门和台北。地区、别名和坐标参考[和风天气常用地区列表](https://github.com/qwd/LocationList/blob/master/China-City-List-latest.csv) v202506200，补入本项目常用拼音和地标别名。台北的编码仅作目录检索。
 
-[scenes.json](scenes.json) 记录晴、雨、雾、多云各 41 幅，雪 27 幅，另有 6 幅通用天空。每个场景包含一张 720 像素宽的预览图和一张预报大图，文件名中的 12 位版本号取自各文件的 SHA-256。颜色与尺寸用于延伸预报页宽幅背景。图景为项目插画，不能代替实况照片。
+[scenes.json](scenes.json) 记录晴、多云、阴、雨、雾各 41 幅，雪 27 幅，另有 7 幅通用天空，共 239 幅。卡片优先使用 1024 像素宽的 AVIF，兼容图为 720 像素宽的 WebP。浏览器按支持情况选一张，各自不超过 85 KiB。进入预报后使用原始像素尺寸的 WebP 大图，文件名中的 12 位版本号取自各文件的 SHA-256。颜色与尺寸用于延伸预报页宽幅背景。图景为项目插画，不能代替实况照片。
 
-更新素材时分别校验 `static/weather/art/cards/` 和 `static/weather/art/scenes/`，同步修改文件名与清单。`python tools/package_web.py` 会检查图景内容和版本是否一致。部署环境只缓存带版本的图片，账户接口不缓存。目录不会预请求天气或图片。
+更新素材时分别校验 `static/weather/art/cards/` 和 `static/weather/art/scenes/`，同步修改文件名与清单。`python tools/package_web.py` 会检查图景内容和版本是否一致。部署环境只缓存带版本的图片，账户接口不缓存。目录不会预请求天气或图片。阴天昼夜共用独立阴天画稿。大雨、强阵雨、强雷雨和强雷雨伴冰雹使用雨景和网页雨幕，保留资料源天气名称。未给出强度的降水不加雨幕。

@@ -1,4 +1,5 @@
 import {api, esc, go, state, toast} from './common.js';
+import {rainLayers, rainSwitch} from './weather-effects.js';
 
 const glyphs = {
   pin: 'M20 10c0 5.5-8 12-8 12S4 15.5 4 10a8 8 0 1 1 16 0ZM15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
@@ -41,16 +42,25 @@ function panorama(art, backup = false) {
   if (!image) return '';
   const [top, middle, low] = image.tones, [width, height] = image.size;
   const night = art.night && image.key !== 'sky-night';
-  return `<span class="cw-art ${night?'cw-night':''} ${art.overcast?'cw-grey':''}" aria-hidden="true"
+  const source = image.avif ? `<source type="image/avif" srcset="${esc(image.avif)}">` : '';
+  return `<span class="cw-art ${night?'cw-night':''} ${art.overcast?'cw-overcast':''} ${art.downpour?'cw-downpour':''}" aria-hidden="true"
     data-key="${esc(image.key)}" style="--cw-top:${esc(top)};--cw-mid:${esc(middle)};--cw-low:${esc(low)}">
-    <img alt="" src="${esc(image.src)}" width="${width}" height="${height}" decoding="async" draggable="false"></span>`;
+    <picture>${source}<img alt="" src="${esc(image.src)}" width="${width}" height="${height}" decoding="async" draggable="false"></picture>
+    ${art.downpour ? rainLayers() : ''}</span>`;
 }
 function imageFallback(node, art) {
   const img = by(node, '.cw-art img');
   if (!img) return;
   const fail = () => {
     if (!node.contains(img)) return;
-    const layer = img.parentElement;
+    // If a selected AVIF is missing or corrupt, try this city's WebP first.
+    const source = img.parentElement.querySelector('source');
+    if (source && img.currentSrc.endsWith('.avif')) {
+      img.addEventListener('error', fail, {once:true});
+      source.remove();
+      return;
+    }
+    const layer = img.closest('.cw-art');
     by(node, '.cw-landmark')?.remove();
     const line = by(node,'.cw-bottom');
     if (line && !line.textContent.trim()) line.innerHTML = `<span>${icon('drop',17)}湿度 ${esc(line.dataset.humidity)}</span>`;
@@ -77,7 +87,7 @@ export function showForecastScene(root, data, index = -1) {
     : `<span>体感 ${value(now?.apparent_temperature,'°',1)}</span><span>湿度 ${value(now?.humidity,' %')}</span><span>风速 ${value(now?.wind_speed,' m/s',1)}</span>`;
   hero.className = `cw-hero ${sceneClass(art)}`;
   hero.innerHTML = `${panorama(art)}<div class="cw-head-copy">
-    <div class="cw-location"><h2>${esc(c.city.name)}</h2>${landmark(art)}</div>
+    <div class="cw-location"><h2>${esc(c.city.name)}</h2>${landmark(art)}${art?.downpour ? rainSwitch() : ''}</div>
     <div class="cw-current"><strong>${reading}</strong><span>${esc(condition)}</span></div>
     <div class="cw-measure">${metrics}</div>
     <div class="cw-valid">${esc(title)} · 北京时间${day && now?'<button data-now>回到当前</button>':''}</div></div>`;
@@ -173,6 +183,7 @@ function paint(w) {
       <button class="cw-plain" data-act="list" aria-label="紧凑视图" aria-pressed="${!!w.compact}">${icon('list',17)}<span>紧凑</span></button>` : ''}
     ${iconBtn('visibility',visible?'hide':'eye',label)}</div>`;
   by(w.root,'[data-time]').textContent = dateInBeijing() + ' 北京时间';
+  by(w.root,'[data-motion]').innerHTML = visible && cards.some(c => c.art?.downpour) ? rainSwitch() : '';
   by(w.root,'[data-info]').textContent = !visible ? '已暂停更新' : !n ? '关注后显示天气' : state.offline ? '离线工作台' : w.refreshing ? '正在更新' : '模式天气';
   const list = by(w.root,'.cw-cards');
   list.classList.toggle('cw-compact',!!w.compact);
@@ -521,7 +532,7 @@ export async function renderWeather(root) {
     checkedAt:0, resume:null, remote:resume?.remote};
   root.classList.add('cw-wall');
   root.innerHTML=`<header class="cw-heading"><div><h1>城市天气</h1>
-      <div class="cw-sub"><time data-time>${dateInBeijing()} 北京时间</time> · <span data-info>正在读取关注名单</span></div></div>
+      <div class="cw-sub"><time data-time>${dateInBeijing()} 北京时间</time> · <span data-info>正在读取关注名单</span><span data-motion></span></div></div>
     <div class="cw-tools"><div class="cw-find"><label class="cw-field">${icon('search',21)}
       <input type="search" aria-label="搜索城市、拼音、地标或坐标" placeholder="搜索城市、拼音或地标" maxlength="100" autocomplete="off"
         role="combobox" aria-haspopup="dialog" aria-expanded="false" aria-controls="cw-quick" value="${esc(w.query)}"></label>

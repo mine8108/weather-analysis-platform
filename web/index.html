@@ -22,7 +22,20 @@
  <feColorMatrix in="SourceGraphic" type="matrix" result="blueHour" values=".255 .018 -.082 0 .053   .058 .254 -.042 0 .085  -.052 .08 .366 0 .128  0 0 0 1 0"/>
  <feColorMatrix in="SourceGraphic" type="matrix" result="lamps" values="1.06 -.31 -.73 0 -.04   .53 -.155 -.365 0 -.02  .08 -.02 -.06 0 0  0 0 0 1 0"/>
  <feComposite in="blueHour" in2="lamps" operator="arithmetic" k1="0" k2="1" k3="1" k4="0"/>
-</filter></defs>
+</filter>
+<filter id="overcast-night" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+ <feColorMatrix in="SourceGraphic" type="matrix" result="nightBase" values=".37 .056 -.084 0 .027   .066 .38 -.012 0 .039  -.054 .096 .466 0 .068  0 0 0 1 0"/>
+ <feComponentTransfer in="nightBase" result="deep">
+  <feFuncR type="table" tableValues=".018 .115 .308 .45 .63 .80 1"/>
+  <feFuncG type="table" tableValues=".043 .129 .308 .525 .665 .836 1"/>
+  <feFuncB type="table" tableValues=".067 .215 .370 .566 .754 .903 1"/>
+ </feComponentTransfer>
+ <feColorMatrix in="SourceGraphic" result="gold" type="matrix" values="2.13 -.84 -1.16 0 -.115   1.15 -.39 -.66 0 -.087   .24 -.06 -.16 0 -.016   0 0 0 1 0"/>
+ <feColorMatrix in="SourceGraphic" result="lit" type="matrix" values="3.94 1.24 -.54 0 -3.52   3.94 1.24 -.54 0 -3.52   3.94 1.24 -.54 0 -3.52   0 0 0 1 0"/>
+ <feComposite in="gold" in2="lit" operator="arithmetic" k1="1" k2="0" k3="0" k4="0" result="window"/>
+ <feComposite in="deep" in2="window" operator="arithmetic" k1="0" k2="1" k3=".96" k4="0"/>
+</filter>
+</defs>
 </svg>
   <div id="app"><div class="boot" role="status">正在连接工作台…</div></div>
   <div id="notice" role="status" hidden></div>

@@ -387,7 +387,7 @@ def test_daily_native_rain_boundaries_and_cooling():
 
 
 def test_directory_preview_does_not_change_favourites(client, monkeypatch):
-    from modules.weather_scenes import scene_for
+    from modules.weather_scenes import forecast_scene, scene_for
 
     places = client.get("/api/weather/directory").json()["cities"]
     assert len(places) == len({p["id"] for p in places}) == 300
@@ -398,7 +398,22 @@ def test_directory_preview_does_not_change_favourites(client, monkeypatch):
     assert scene_for(city["三亚"], 71, 1)["image"]["key"] == "sky-snow"
     assert scene_for(city["哈尔滨"], 71, 0)["image"]["key"] == "harbin-snow"
     assert scene_for(city["哈尔滨"], None, 0) is None
-    assert scene_for(hangzhou, 3, 0)["night"] and scene_for(hangzhou, 3, 0)["overcast"]
+    night = scene_for(hangzhou, 3, 0)
+    assert night["night"] and night["overcast"] and night["image"]["key"] == "hangzhou-overcast"
+    assert night["image"] == scene_for(hangzhou, 3, 1)["image"]
+    assert night["fallback"] == scene_for(jiujiang, 3, 0)["image"]
+    assert night["fallback"]["key"] == "sky-overcast"
+    assert scene_for(hangzhou, 2, 0)["image"]["key"] == "hangzhou-cloud"
+    rain = scene_for(hangzhou, 61, 1)
+    for code in (65, 82, 97, 99):
+        storm = scene_for(hangzhou, code, 1)
+        assert storm["downpour"] and storm["image"] == rain["image"]
+    for code in (51, 61, 63, 71, 81, 95):
+        assert not scene_for(hangzhou, code, 0)["downpour"]
+    assert not scene_for(hangzhou, None, 0, precipitation="rain")["downpour"]
+    big = forecast_scene(hangzhou, "强阵雨")
+    assert big["downpour"] and big["image"] == forecast_scene(hangzhou, "小雨")["image"]
+    assert "avif" not in big["image"] and "/scenes/" in big["image"]["src"]
     fav = client.get("/api/weather").json()["suggestions"]
     saved = client.post("/api/weather/preferences", json={"cities": fav}).json()["cities"]
     assert client.post("/api/weather/preferences", json={"cities": fav + [hangzhou]}).status_code == 400

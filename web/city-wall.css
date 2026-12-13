@@ -106,14 +106,11 @@
 .cw-sources p{padding:10px 0}
 .cw-scene{position:relative;overflow:hidden;isolation:isolate;background:var(--cw-air);color:var(--cw-ink)}
 .cw-scene.is-night{--cw-air:#182b54;--cw-ink:#f8fbff}
-.cw-art,.cw-art img,.cw-art::after{position:absolute;inset:0;pointer-events:none}
+.cw-art,.cw-art img{position:absolute;inset:0;pointer-events:none}
 .cw-art{display:block;overflow:hidden;isolation:isolate;background:linear-gradient(175deg,var(--cw-top),var(--cw-mid) 57%,var(--cw-low));z-index:0}
 .cw-art img{display:block;width:100%;height:100%;object-fit:cover;object-position:69% 50%}
-.cw-art.cw-grey{filter:saturate(.52) brightness(.925)}
-.cw-art.cw-grey::after{content:"";background:linear-gradient(#9da8b9cf,#aebac99b 25%,#b2bec95f 41%,#b9c9d415 60%,#8996a615)}
 .cw-art.cw-night::before{position:absolute;inset:0;z-index:1;content:"";background:linear-gradient(175deg,#10162e48,transparent 59%,#0e17451a)}
 .cw-art.cw-night{filter:url('#evening-grade')}
-.cw-art.cw-night.cw-grey{filter:saturate(.47) url('#evening-grade') brightness(.89)}
 .cw-card{width:100%;min-width:0;container-type:inline-size;aspect-ratio:2.135;min-height:170px;border-radius:clamp(10px,1vw,16px)}
 .cw-card button{position:absolute;border:0;color:inherit}
 .cw-card .cw-main,.cw-card .cw-main:hover:not(:disabled){inset:0;padding:0 5%;width:100%;height:100%;border-radius:inherit;text-align:left;justify-content:flex-start;background:none}
@@ -228,6 +225,70 @@
   padding:8px 5px;gap:5px;min-height:100%;font-size:inherit;line-height:inherit;border-color:transparent;background:none;color:inherit}
 .forecast-view .fc-days button[aria-pressed=true]{border-color:var(--accent);background:var(--soft)}
 .forecast-view .fc-days button:hover:not(:disabled){background:var(--soft)}
+/* A dedicated dry, overcast painting needs no grey veil. */
+.cw-art.cw-night.cw-overcast{filter:url('#overcast-night')}
+.cw-art.cw-night.cw-overcast::before{background:linear-gradient(176deg,#0d163d3c,transparent 48%,#0716310a)}
+.cw-cards:not(.cw-compact) .cw-card:not(.is-night):has(.cw-overcast) .cw-main::before{
+  background:linear-gradient(90deg,#eaf1f9f2 0%,#eaf1f9d9 16%,#eaf1f9a8 24%,#eaf1f945 34%,transparent 49%)}
+.cw-cards:not(.cw-compact) .cw-card.is-night:has(.cw-overcast) .cw-main::before{
+  background:linear-gradient(90deg,#111f40d9 0%,#142543b2 19%,#18274578 30%,transparent 49%)}
+.cw-hero:not(.is-night) .cw-art.cw-overcast{background:linear-gradient(108deg,#ecf3fcbd,transparent 62%),
+  linear-gradient(var(--cw-top),var(--cw-mid) 60%,var(--cw-low))}
+
+/* The weather source controls rain intensity. Never add a second image request. */
+.cw-art.cw-downpour{--cw-distant:.52;--cw-near:.59}
+.cw-art.cw-downpour img{filter:brightness(.79) saturate(.77) contrast(.95)}
+.cw-art.cw-downpour span,.cw-art.cw-downpour .cw-squall i,.cw-squall i:before,.cw-squall i:after{
+ position:absolute;inset:0;pointer-events:none;display:block}
+.cw-art.cw-downpour .cw-cloud-bank{
+ background:
+ radial-gradient(ellipse 59% 42% at 82% -3%,#0d1f3c94,transparent 95%),
+ radial-gradient(ellipse 69% 53% at 17% -12%,#132a44bd,transparent 94%),
+ linear-gradient(176deg,#1c345443,transparent 42%),
+ radial-gradient(ellipse 96% 34% at 27% 58%,#cbdeeb85,#b7cddd4a 53%,transparent 98%),
+ linear-gradient(97deg,#97b7ce5c 0%,transparent 90%),
+ linear-gradient(0deg,#b5cfe63b,transparent 14%);
+}
+.cw-art.cw-downpour .cw-squall{overflow:hidden;z-index:2}
+.cw-art.cw-downpour .cw-squall i{inset:0 -35%;transform:skewX(-12deg)}
+.cw-squall i:before,.cw-squall i:after{content:"";top:-181px;background-image:var(--cw-fine-rain);opacity:var(--cw-distant);--cw-fall:181px;animation:cw-rainfall .67s linear infinite paused}
+.cw-squall i:after{top:-237px;background-image:var(--cw-close-rain);opacity:var(--cw-near);--cw-fall:237px;animation-duration:.48s;animation-delay:-.24s}
+:root[data-rain="on"] .cw-squall i:before,:root[data-rain="on"] .cw-squall i:after{animation-play-state:running}
+@keyframes cw-rainfall{to{transform:translateY(var(--cw-fall))}}
+.cw-art.cw-downpour.cw-night{
+ --cw-distant:.31;--cw-near:.34;filter:none;background:linear-gradient(153deg,#19294c,#283e62 63%,#182644)}
+.cw-art.cw-downpour.cw-night img{filter:url('#evening-grade') brightness(.88) saturate(.88)}
+.cw-art.cw-downpour.cw-night .cw-cloud-bank{
+ background:radial-gradient(ellipse 93% 56% at 63% -13%,#080f21bf,transparent 95%),
+ radial-gradient(ellipse 80% 47% at 31% 62%,#7997b85e,#5876993b 53%,transparent 96%),linear-gradient(178deg,#0c1b3947,transparent 57%,#92b0d529)}
+.cw-cards:not(.cw-compact) .cw-card:not(.is-night):has(.cw-downpour) .cw-main::before{
+ background:linear-gradient(90deg,#e7eff8f0,#e6eff8d1 16%,#e1ecf6a0 26%,#dce8f548 36%,transparent 54%)}
+.cw-card .cw-art.cw-downpour .cw-squall{mask-image:linear-gradient(90deg,transparent,#0004 20%,black 47%)}
+.cw-hero .cw-art.cw-downpour .cw-cloud-bank,.cw-hero .cw-art.cw-downpour .cw-squall{
+ mask-image:linear-gradient(90deg,transparent 6%,#0001 30%,#0008 48%,#000 64%)}
+.cw-hero .cw-art.cw-downpour:not(.cw-night){background:linear-gradient(115deg,#edf5fc 4%,transparent 66%),linear-gradient(var(--cw-top),var(--cw-mid) 70%,var(--cw-low))}
+
+.cw-sub .cw-rain-switch,.cw-location .cw-rain-switch{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;vertical-align:middle;font-weight:500;
+  padding:0 4px;min-width:32px;min-height:32px;border:0;background:none;color:inherit;font-size:14px;white-space:nowrap}
+.cw-sub .cw-rain-switch{margin:-5px 0 -4px 10px;color:var(--muted)}
+.cw-sub .cw-rain-switch:hover:not(:disabled),.cw-location .cw-rain-switch:hover:not(:disabled){
+  color:inherit;background:transparent;text-decoration:underline;text-underline-offset:3px}
+@media(max-width:710px){
+  .cw-hero .cw-art.cw-downpour .cw-cloud-bank,.cw-hero .cw-art.cw-downpour .cw-squall{
+    mask-image:linear-gradient(0deg,black 0%,#000e 31%,#0002 55%,transparent 73%)}
+  .cw-hero:not(.is-night) .cw-art.cw-overcast{background:linear-gradient(145deg,#f2f6fcd6,transparent 68%),
+    linear-gradient(var(--cw-mid),var(--cw-top) 63%,var(--cw-mid))}
+  .cw-hero .cw-art.cw-downpour:not(.cw-night){background:linear-gradient(145deg,#eaf2faef,transparent 82%),
+    linear-gradient(var(--cw-mid),var(--cw-top) 63%,var(--cw-mid))}
+  .cw-sub .cw-rain-switch{margin-left:3px}
+  .cw-sub .cw-rain-switch span,.cw-location .cw-rain-switch span{display:none}
+}
+@media print{
+  .cw-squall i::before,.cw-squall i::after{animation:none}
+  .cw-location .cw-rain-switch,.cw-sub .cw-rain-switch{display:none}
+}
+
 @media(max-width:1120px){
   .cw-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
   .cw-heading,.cw-bar{padding-left:4px}

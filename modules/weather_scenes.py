@@ -11,9 +11,12 @@ from .weather_view_model import WEATHER_LABELS, city_id, number, weather_scene
 
 DATA = Path(__file__).resolve().parents[1] / "assets" / "landmarks"
 RECOMMENDED = ("南昌", "上海", "重庆", "北京", "九江", "赣州")
-_KINDS = {"sunny": "clear", "partly-cloudy": "cloud", "cloudy": "cloud", "overcast": "cloud",
+_KINDS = {"sunny": "clear", "partly-cloudy": "cloud", "cloudy": "cloud", "overcast": "overcast",
           "fog": "fog", "snow": "snow", "thunder": "rain", "rain": "rain"}
 _CODES = {label: code for code, label in WEATHER_LABELS.items()}
+# These existing model categories can use a denser rain curtain. Never infer
+# a warning or a rainfall total from the illustration or a phase-only flag.
+_DOWNPOUR = {65, 82, 97, 99}
 
 
 @lru_cache(maxsize=1)
@@ -56,12 +59,17 @@ def scene_for(city, code, is_day, *, large=False, precipitation=None):
 
     def image(key):
         item = catalog[key]
-        return {"key": key, "src": f"static/weather/art/{size}/{key}.{item[size]}.webp",
-                "size": item["size"], "tones": item["tones"]}
+        base = f"static/weather/art/{size}/{key}."
+        result = {"key": key, "src": f"{base}{item[size]}.webp",
+                  "size": item["size"], "tones": item["tones"]}
+        if not large:
+            result["avif"] = f"{base}{item['avif']}.avif"
+        return result
 
     custom = chosen in catalog
     return {"image": image(chosen if custom else generic), "fallback": image(generic) if custom else None,
-            "landmark": mark["name"] if custom else "", "night": not is_day, "overcast": weather == "overcast"}
+            "landmark": mark["name"] if custom else "", "night": not is_day,
+            "overcast": weather == "overcast", "downpour": value in _DOWNPOUR}
 
 
 def forecast_scene(city, condition):

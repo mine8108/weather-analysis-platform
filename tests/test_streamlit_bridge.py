@@ -10,6 +10,7 @@ from starlette.testclient import TestClient
 from api import accounts
 from api.core import Session
 from api.main import app
+from modules.weather_scenes import places, scene_for
 from streamlit_bridge import PUBLIC_ORIGIN, serve_workbench
 
 cloud = Starlette(routes=[Mount("/workbench", app=serve_workbench)])
@@ -28,6 +29,13 @@ def test_cloud_mount_preserves_auth_and_same_origin(monkeypatch):
         assert page.status_code == 200 and 'src="web/app.js"' in page.text
         assert "frame-ancestors 'self'" in page.headers["content-security-policy"]
         assert browser.get("/workbench/web/app.js").status_code == 200
+        assert browser.get("/workbench/web/weather-effects.js").status_code == 200
+        city = next(c for c in places().values() if c["zh"] == "重庆")
+        image = scene_for(city, 3, 0)["image"]
+        for field, mime in (("avif", "image/avif"), ("src", "image/webp")):
+            res = browser.get("/workbench/" + image[field])
+            assert res.status_code == 200 and res.headers["content-type"] == mime
+            assert "immutable" in res.headers["cache-control"] and 0 < len(res.content) <= 85 * 1024
         assert browser.get("/workbench/api/manual").status_code == 404
         start = {"path": "/api/session", "method": "GET"}
         assert not browser.post(RPC, json=start).json()["data"]["previewEnabled"]

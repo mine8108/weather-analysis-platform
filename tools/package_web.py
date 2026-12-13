@@ -25,7 +25,7 @@ MODULES = """
 API = "__init__ accounts core forecast forecast_air main observations vision weather_sources".split()
 WEB = """
     index.html style.css app.js common.js workspace.js
-    observations.js observations.css forecast.js forecast.css city-wall.js city-wall.css vision.js vision.css
+    observations.js observations.css forecast.js forecast.css city-wall.js city-wall.css weather-effects.js vision.js vision.css
     era5-guide.html era5-guide.css era5-guide.pdf era5-example.csv
     fonts/noto-sans-sc-ui.woff2 fonts/OFL.txt
 """.split()
@@ -53,11 +53,12 @@ def manifest() -> dict[str, Path]:
     versions = json.loads(source(scenes).read_text(encoding="utf-8"))
     artwork = []
     for key, entry in versions.items():
-        for size in ("cards", "scenes"):
-            digest = entry[size]
+        for field, folder, ext in (("cards", "cards", "webp"), ("avif", "cards", "avif"),
+                                   ("scenes", "scenes", "webp")):
+            digest = entry[field]
             if not re.fullmatch(r"[a-z-]+", key) or not re.fullmatch(r"[0-9a-f]{12}", digest):
                 raise ValueError("Invalid scene metadata")
-            path = f"static/weather/art/{size}/{key}.{digest}.webp"
+            path = f"static/weather/art/{folder}/{key}.{digest}.{ext}"
             if not hashlib.sha256(source(path).read_bytes()).hexdigest().startswith(digest):
                 raise ValueError(f"Scene content changed without updating its version: {key}")
             artwork.append(path)
