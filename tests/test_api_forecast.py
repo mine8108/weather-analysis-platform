@@ -310,6 +310,11 @@ def test_wall_limited_primary_keeps_gfs_range_and_precipitation_art(monkeypatch)
     session.state["wall_weather"][key][1]["wall_date"] = "2026-12-12"
     stale = forecast._wall(session, update=False)["cards"][0]
     assert stale["stale"] and stale["temperature_range"] is None
+    # Editing one account's cache must not make the public snapshot stale for another.
+    other = Session("other", client=object(), state={"metadata": {"cities": [city]}})
+    fresh = forecast._wall(other, update=False)["cards"][0]
+    assert not fresh["stale"] and fresh["temperature_range"] == card["temperature_range"]
+    assert other.state["wall_weather"][key][1]["trend"] is not session.state["wall_weather"][key][1]["trend"]
 
 
 def test_hourly_aqi_2026_rounding_thresholds_and_missing():
@@ -427,7 +432,7 @@ def test_overlapping_batches_share_only_common_coordinates(monkeypatch):
     monkeypatch.setattr(forecast, "_refresh_wall", query)
 
     def read(uid, cities):
-        return forecast._shared_refresh(Session(uid), cities, False, "weather", 600, False,
+        return forecast._shared_refresh(Session(uid), cities, False, "weather", 900, False,
                                         forecast.time.monotonic())[0]
 
     with ThreadPoolExecutor(2) as pool:
@@ -463,4 +468,55 @@ def test_failed_batch_can_retry_and_city_observations_stay_local(monkeypatch):
     row = {"kind": "observed", "city": city["zh"], "aqi": 50}
     monkeypatch.setattr(forecast, "_refresh_wall", lambda *_: ({key: row}, []))
     assert read()[key][1] == row
+    assert not forecast._wall_inflight and not forecast._wall_cache
+
+
+def test_concurrent_air_fallback_reuses_public_rows_not_account_city(monkeypatch):
+    from collections import OrderedDict
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    # Simulate a still-current national issue whose ten-minute fetch TTL has expired.
+    now = forecast.datetime(2026, 12, 13, 21)
+    monkeypatch.setattr(forecast, "datetime", SimpleNamespace(now=lambda tz: now.replace(tzinfo=tz)))
+    a, b, c = forecast._suggestions()[:3]
+    rows = [(now, {a["zh"]: 42, b["zh"]: 65, c["zh"]: 31})]
+    monkeypatch.setattr(forecast, "_observations", {now.date(): (forecast.time.monotonic() - 601, rows)})
+    monkeypatch.setattr(forecast, "_wall_cache", OrderedDict())
+    monkeypatch.setattr(forecast, "_wall_inflight", {})
+    monkeypatch.setattr(forecast, "secret", lambda *_: None)
+    first, waiting = Event(), Event()
+    calls = []
+
+    class Joined(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout)
+
+    def unavailable(session, url, params):
+        calls.append((session.uid, url))
+        if url == forecast.AIR:
+            first.set()
+            assert waiting.wait(5)
+        raise HTTPException(502, "模拟上游中断")
+
+    monkeypatch.setattr(forecast, "Future", Joined)
+    monkeypatch.setattr(forecast, "_fetch", unavailable)
+    key = forecast.city_id(a)
+
+    def read(uid, cities):
+        return forecast._shared_refresh(Session(uid), cities, True, "air", 1800, False,
+                                        forecast.time.monotonic())[0]
+
+    with ThreadPoolExecutor(2) as pool:
+        owner = pool.submit(read, "owner", [a, c])
+        assert first.wait(5)
+        other = pool.submit(read, "other", [dict(a, zh=b["zh"])])
+        entry = owner.result(timeout=8)
+        follower = other.result(timeout=8)
+    assert entry[key][1]["aqi"] == 42 and entry[forecast.city_id(c)][1]["aqi"] == 31
+    assert follower[key][1]["city"] == b["zh"] and follower[key][1]["aqi"] == 65
+    assert "上次更新" in follower[key][1]["source"]
+    assert calls == [("owner", forecast.AIR), ("owner", airq.CITY)]
     assert not forecast._wall_inflight and not forecast._wall_cache

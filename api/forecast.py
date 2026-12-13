@@ -8,7 +8,9 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import Future, TimeoutError
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+from functools import cache
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
@@ -290,7 +292,7 @@ def _batch_wall(session, batch, air, dynamic=False):
     return found
 
 
-def _monitor_rows(session, as_of):
+def _monitor_rows(session, as_of, *, cached_only=False):
     """National, non-personal rows shared across city requests for ten minutes."""
     now = beijing_time(as_of)
     for day in [now.date()] + ([now.date() - timedelta(days=1)] if now.hour < 4 else []):
@@ -299,6 +301,11 @@ def _monitor_rows(session, as_of):
             cached = _observations.get(day)
         if cached and tick - cached[0] < 600:
             rows = cached[1]
+        elif cached_only:
+            # The owner already attempted a refresh. Never retry on a waiter's quota.
+            if cached and cached[1]:
+                return cached[1], True
+            continue
         else:
             try:
                 head, status, version = _fetch(session, airq.CITY, {"day": day, "tail": False})
@@ -348,7 +355,15 @@ def _owm(session, city, as_of, key):
     return frame
 
 
-def _backup_air(session, city, as_of, *, days=None, allow_owm=True):
+def _match_monitor(city, as_of, report):
+    rows, reused = report
+    point = airq.observed(rows, city, as_of)
+    if point and reused:
+        point["source"] += " · 上次更新"
+    return point
+
+
+def _backup_air(session, city, as_of, *, days=None, allow_owm=True, monitor=None):
     """Return a single estimate/observation, or the forecast frame for a point query."""
     key = secret("OPENWEATHER_AIR_KEY") if allow_owm else None
     if key:
@@ -368,11 +383,8 @@ def _backup_air(session, city, as_of, *, days=None, allow_owm=True):
             if exc.status_code != 502:
                 raise
     if airq.city_name(city):
-        rows, reused = _monitor_rows(session, as_of)
-        point = airq.observed(rows, city, as_of)
-        if point and reused:
-            point["source"] += " · 上次更新"
-        return None, point
+        report = monitor() if monitor else _monitor_rows(session, as_of)
+        return None, _match_monitor(city, as_of, report)
     return None, None
 
 
@@ -390,11 +402,18 @@ def _refresh_wall(session, batch, air):
                 return found, failures
     if air:
         deadline = time.monotonic() + 10
+        as_of = datetime.now(BEIJING)
+
+        @cache
+        def monitor():
+            # All missing cities in this batch use the same public table, even on stale fallback.
+            return _monitor_rows(session, as_of)
+
         for city in batch:
             if city_id(city) in found:
                 continue
             try:
-                _, point = _backup_air(session, city, datetime.now(BEIJING), allow_owm=time.monotonic() < deadline)
+                _, point = _backup_air(session, city, as_of, allow_owm=time.monotonic() < deadline, monitor=monitor)
                 if point:
                     found[city_id(city)] = point
             except HTTPException as exc:
@@ -473,12 +492,10 @@ def _shared_refresh(session, batch, air, name, ttl, force, started):
         elif air and rematch:
             # Match city-level observations again using this user's own place name.
             city = next(c for c in batch if city_id(c) == key)
-            try:
-                _, observed = _backup_air(session, city, datetime.now(BEIJING), allow_owm=False)
-                if observed:
-                    entries[key] = (time.monotonic(), observed)
-            except HTTPException as exc:
-                failures.append(exc.detail)
+            as_of = datetime.now(BEIJING)
+            observed = _match_monitor(city, as_of, _monitor_rows(session, as_of, cached_only=True))
+            if observed:
+                entries[key] = (time.monotonic(), observed)
     return entries, failures
 
 
@@ -518,6 +535,9 @@ def _wall(session, *, update, force=False):
                 what = "空气质量" if air else "城市天气"
                 notices.append(f"{len(pending) - len(found)} 座城市的{what}未更新。"
                                + (failures[-1] if failures else "未返回有效数值。"))
+        if share:
+            # Detach mutable readings and nested trends from other accounts and the public cache.
+            cache = deepcopy(cache)
         session.state["wall_" + name] = cache
         data[name] = {k: dict(v[1], stale=k in pending and k not in found) for k, v in cache.items()}
     today = datetime.now(BEIJING).date().isoformat()
