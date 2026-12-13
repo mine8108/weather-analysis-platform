@@ -298,7 +298,8 @@ def test_wall_limited_primary_keeps_gfs_range_and_precipitation_art(monkeypatch)
     monkeypatch.setattr(forecast, "_fetch", fetch)
     card = forecast._wall(session, update=True)["cards"][0]
     assert card["source"] == "Dynamical · GFS" and card["condition"] == "有降水"
-    assert card["art"]["image"]["key"] == "shanghai-rain" and card["art"]["night"]
+    assert card["art"]["image"]["key"] == "shanghai-rain-night" and card["art"]["night"]
+    assert not card["art"]["downpour"]
     assert card["temperature_range"] == dict(period="next24", first="2026-12-13T22:00", step=1, low=7, high=12)
     assert forecast._wall(session, update=True, force=True)["cards"][0] == card
     assert calls == [forecast.WEATHER, sources.DYNAMICAL, forecast.AIR]
@@ -386,6 +387,23 @@ def test_daily_native_rain_boundaries_and_cooling():
     assert [s.y0 for s in summer.layout.shapes] == [35, 37, 40]
 
 
+def test_city_night_paintings_match_the_current_forecast():
+    from modules.city_landmarks import landmark_for_city
+    from modules.weather_scenes import places, scene_for
+
+    for city in places().values():
+        mark = landmark_for_city(city)
+        if not mark:
+            continue
+        for code, kind in [(0, "clear"), (1, "overcast"), (2, "overcast"), (3, "overcast"), (61, "rain")]:
+            wall = scene_for(city, code, 0)
+            hero = scene_for(city, code, 0, large=True)
+            expected = f"{mark['id']}-{kind}-night"
+            assert wall["night"] and hero["night"]
+            assert wall["image"]["key"] == expected == hero["image"]["key"]
+            assert "avif" in wall["image"] and "avif" not in hero["image"]
+
+
 def test_directory_preview_does_not_change_favourites(client, monkeypatch):
     from modules.weather_scenes import forecast_scene, scene_for
 
@@ -399,15 +417,23 @@ def test_directory_preview_does_not_change_favourites(client, monkeypatch):
     assert scene_for(city["哈尔滨"], 71, 0)["image"]["key"] == "harbin-snow"
     assert scene_for(city["哈尔滨"], None, 0) is None
     night = scene_for(hangzhou, 3, 0)
-    assert night["night"] and night["overcast"] and night["image"]["key"] == "hangzhou-overcast"
-    assert night["image"] == scene_for(hangzhou, 3, 1)["image"]
+    assert night["night"] and night["overcast"] and night["image"]["key"] == "hangzhou-overcast-night"
+    assert scene_for(hangzhou, 3, 1)["image"]["key"] == "hangzhou-overcast"
     assert night["fallback"] == scene_for(jiujiang, 3, 0)["image"]
     assert night["fallback"]["key"] == "sky-overcast"
-    assert scene_for(hangzhou, 2, 0)["image"]["key"] == "hangzhou-cloud"
+    cloudy = scene_for(hangzhou, 2, 0)
+    assert cloudy["image"] == night["image"] and not cloudy["overcast"]
+    assert cloudy["fallback"]["key"] == "sky-cloud"
+    assert scene_for(hangzhou, 2, 1)["image"]["key"] == "hangzhou-cloud"
+    assert scene_for(jiujiang, 0, 0)["image"]["key"] == "sky-night"
+    assert scene_for(hangzhou, 45, 0)["image"]["key"] == "hangzhou-fog"
     rain = scene_for(hangzhou, 61, 1)
     for code in (65, 82, 97, 99):
         storm = scene_for(hangzhou, code, 1)
         assert storm["downpour"] and storm["image"] == rain["image"]
+        dark = scene_for(hangzhou, code, 0)
+        assert dark["downpour"] and dark["image"] == scene_for(hangzhou, 61, 0)["image"]
+        assert dark["image"]["key"] == "hangzhou-rain-night"
     for code in (51, 61, 63, 71, 81, 95):
         assert not scene_for(hangzhou, code, 0)["downpour"]
     assert not scene_for(hangzhou, None, 0, precipitation="rain")["downpour"]

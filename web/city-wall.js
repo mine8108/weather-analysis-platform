@@ -41,9 +41,11 @@ function panorama(art, backup = false) {
   const image = backup ? art?.fallback : art?.image;
   if (!image) return '';
   const [top, middle, low] = image.tones, [width, height] = image.size;
+  // Decide per image, including the fallback. A painted night must not be graded twice.
   const night = art.night && image.key !== 'sky-night';
+  const treatment = !night ? '' : image.key.endsWith('-night') ? 'cw-lit' : 'cw-night';
   const source = image.avif ? `<source type="image/avif" srcset="${esc(image.avif)}">` : '';
-  return `<span class="cw-art ${night?'cw-night':''} ${art.overcast?'cw-overcast':''} ${art.downpour?'cw-downpour':''}" aria-hidden="true"
+  return `<span class="cw-art ${treatment} ${art.overcast?'cw-overcast':''} ${art.downpour?'cw-downpour':''}" aria-hidden="true"
     data-key="${esc(image.key)}" style="--cw-top:${esc(top)};--cw-mid:${esc(middle)};--cw-low:${esc(low)}">
     <picture>${source}<img alt="" src="${esc(image.src)}" width="${width}" height="${height}" decoding="async" draggable="false"></picture>
     ${art.downpour ? rainLayers() : ''}</span>`;

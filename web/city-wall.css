@@ -236,6 +236,15 @@
 .cw-hero:not(.is-night) .cw-art.cw-overcast{background:linear-gradient(108deg,#ecf3fcbd,transparent 62%),
   linear-gradient(var(--cw-top),var(--cw-mid) 60%,var(--cw-low))}
 
+/* A painted night already contains the architecture, lighting and reflections.
+   Protect the readings locally. The colours at the sky edge extend the banner. */
+.cw-cards:not(.cw-compact) .cw-card.is-night:has(.cw-lit) .cw-main::before{
+  background:linear-gradient(90deg,#07193285,#0d1b3763 23%,#06132933 35%,transparent 53%)}
+.cw-card:has(.cw-lit) .cw-copy,.cw-hero:has(.cw-lit) .cw-head-copy{
+  text-shadow:0 1px 4px #03132bcd,0 2px 12px #030d22a3}
+.cw-hero .cw-art.cw-lit{background:linear-gradient(168deg,var(--cw-top),var(--cw-mid) 56%,var(--cw-low))}
+.cw-hero.is-night:has(.cw-lit)::after{background:linear-gradient(90deg,#071a39b3,#0a1c3d68 28%,transparent 59%)}
+
 /* The weather source controls rain intensity. Never add a second image request. */
 .cw-art.cw-downpour{--cw-distant:.52;--cw-near:.59}
 .cw-art.cw-downpour img{filter:brightness(.79) saturate(.77) contrast(.95)}
@@ -259,7 +268,9 @@
 .cw-art.cw-downpour.cw-night{
  --cw-distant:.31;--cw-near:.34;filter:none;background:linear-gradient(153deg,#19294c,#283e62 63%,#182644)}
 .cw-art.cw-downpour.cw-night img{filter:url('#evening-grade') brightness(.88) saturate(.88)}
-.cw-art.cw-downpour.cw-night .cw-cloud-bank{
+.cw-art.cw-downpour.cw-lit{--cw-distant:.31;--cw-near:.34}
+.cw-art.cw-downpour.cw-lit img{filter:none}
+.cw-art.cw-downpour:is(.cw-night,.cw-lit) .cw-cloud-bank{
  background:radial-gradient(ellipse 93% 56% at 63% -13%,#080f21bf,transparent 95%),
  radial-gradient(ellipse 80% 47% at 31% 62%,#7997b85e,#5876993b 53%,transparent 96%),linear-gradient(178deg,#0c1b3947,transparent 57%,#92b0d529)}
 .cw-cards:not(.cw-compact) .cw-card:not(.is-night):has(.cw-downpour) .cw-main::before{
@@ -267,7 +278,7 @@
 .cw-card .cw-art.cw-downpour .cw-squall{mask-image:linear-gradient(90deg,transparent,#0004 20%,black 47%)}
 .cw-hero .cw-art.cw-downpour .cw-cloud-bank,.cw-hero .cw-art.cw-downpour .cw-squall{
  mask-image:linear-gradient(90deg,transparent 6%,#0001 30%,#0008 48%,#000 64%)}
-.cw-hero .cw-art.cw-downpour:not(.cw-night){background:linear-gradient(115deg,#edf5fc 4%,transparent 66%),linear-gradient(var(--cw-top),var(--cw-mid) 70%,var(--cw-low))}
+.cw-hero:not(.is-night) .cw-art.cw-downpour{background:linear-gradient(115deg,#edf5fc 4%,transparent 66%),linear-gradient(var(--cw-top),var(--cw-mid) 70%,var(--cw-low))}
 
 .cw-sub .cw-rain-switch,.cw-location .cw-rain-switch{
   display:inline-flex;align-items:center;justify-content:center;gap:5px;vertical-align:middle;font-weight:500;
@@ -280,7 +291,7 @@
     mask-image:linear-gradient(0deg,black 0%,#000e 31%,#0002 55%,transparent 73%)}
   .cw-hero:not(.is-night) .cw-art.cw-overcast{background:linear-gradient(145deg,#f2f6fcd6,transparent 68%),
     linear-gradient(var(--cw-mid),var(--cw-top) 63%,var(--cw-mid))}
-  .cw-hero .cw-art.cw-downpour:not(.cw-night){background:linear-gradient(145deg,#eaf2faef,transparent 82%),
+  .cw-hero:not(.is-night) .cw-art.cw-downpour{background:linear-gradient(145deg,#eaf2faef,transparent 82%),
     linear-gradient(var(--cw-mid),var(--cw-top) 63%,var(--cw-mid))}
   .cw-sub .cw-rain-switch{margin-left:3px}
   .cw-sub .cw-rain-switch span,.cw-location .cw-rain-switch span{display:none}
@@ -356,6 +367,11 @@
   .cw-hero .cw-art{background:linear-gradient(178deg,var(--cw-top),var(--cw-mid) 80%,var(--cw-low))}
   .cw-hero::after{background:linear-gradient(#eaf6ffe0,#eaf6ffac 42%,transparent 71%)}
   .cw-hero.is-night::after{background:linear-gradient(#122448b5,#14274796 40%,transparent 73%)}
+  .cw-hero:has(.cw-lit) .cw-head-copy{padding-bottom:max(125px,39vw)}
+  .cw-hero.is-night:has(.cw-lit)::after{background:linear-gradient(#07142c78,#09172f61 38%,transparent 75%)}
+  .cw-hero .cw-art.cw-lit{background:linear-gradient(180deg,var(--cw-mid),var(--cw-top) 56%,var(--cw-mid) 78%,var(--cw-low))}
+  /* Blend the sky edge without losing spires or antennas on narrow screens. */
+  .cw-hero .cw-art.cw-lit img{mask-image:linear-gradient(180deg,transparent,#000b 6%,#000 13%)}
   .cw-location h2{font-size:27px}
   .cw-current{margin:6px 0 9px;font-size:19px}
   .cw-current strong{font-size:40px}

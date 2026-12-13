@@ -13,6 +13,9 @@ DATA = Path(__file__).resolve().parents[1] / "assets" / "landmarks"
 RECOMMENDED = ("南昌", "上海", "重庆", "北京", "九江", "赣州")
 _KINDS = {"sunny": "clear", "partly-cloudy": "cloud", "cloudy": "cloud", "overcast": "overcast",
           "fog": "fog", "snow": "snow", "thunder": "rain", "rain": "rain"}
+# Night paintings reuse the same viewpoint. Sharing a painting never changes the
+# forecast label or weather code, which also controls the heavy-rain overlay.
+_NIGHT_KINDS = {"clear": "clear", "cloud": "overcast", "overcast": "overcast", "rain": "rain"}
 _CODES = {label: code for code, label in WEATHER_LABELS.items()}
 # These existing model categories can use a denser rain curtain. Never infer
 # a warning or a rainfall total from the illustration or a phase-only flag.
@@ -55,6 +58,10 @@ def scene_for(city, code, is_day, *, large=False, precipitation=None):
     catalog = illustrations()
     mark = landmark_for_city(city)
     chosen = f"{mark['id']}-{kind}" if mark else None
+    if mark and not is_day and kind in _NIGHT_KINDS:
+        painted = f"{mark['id']}-{_NIGHT_KINDS[kind]}-night"
+        if painted in catalog:
+            chosen = painted
     size = "scenes" if large else "cards"
 
     def image(key):
