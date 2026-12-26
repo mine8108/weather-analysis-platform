@@ -45,9 +45,8 @@ def process_image(raw, name):
 _SETUP_HINT = (
     "读图解析使用服务端配置。本地可使用项目根目录下已被Git忽略的"
     " `.env.local`，也支持进程环境变量或 Streamlit Secrets。\n\n"
-    "默认 Qwen3.8 Flash 使用 `QWEN_VISION_API_KEY`，可复用本机保存的 `BASELINE_VISION_API_KEY`"
-    "或现有 Qwen 的 `LLM_VISION_*` 配置。\n\n"
-    "可选 Terra xhigh 与 Sol high 使用 `OPENAI_API_KEY`，不会混用两家密钥。"
+    "默认 DeepSeek Flash 使用 `DEEPSEEK_API_KEY`，连接 DeepSeek 官方接口。\n\n"
+    "GPT-6.3 Astra 使用 `OPENAI_API_KEY`，两家密钥独立。"
     "`OPENAI_BASE_URL` 可选，默认 `https://api.openai.com/v1`。"
 )
 
@@ -122,10 +121,9 @@ def _generate(cfg, images, note):
     if not allowed:
         return
     # 安全修复（SEC-24）：预算要预留本次图片 prompt 的开销，否则实际总量会超配额。
-    # 不再叠加固定单次上限：本次预算就是当日剩余额度。
     from modules.vision_service import build_prompt
-    prompt = build_prompt(images, note) if cfg.get("profile") == "qwen" else build_chart_prompt(images, note)
-    budget = quota_budget(quota_state, estimate_image_tokens(images) + len(prompt.encode("utf-8")) + 800)
+    prompt = build_prompt(images, note) if cfg.get("profile") else build_chart_prompt(images, note)
+    budget = quota_budget(quota_state, estimate_image_tokens(images, cfg.get("profile")) + len(prompt.encode("utf-8")) + 800)
     if cfg.get("output_cap"):
         budget = min(budget, cfg["output_cap"])
     if budget <= 0:
@@ -148,8 +146,8 @@ def _generate(cfg, images, note):
         except Exception as exc:  # noqa: BLE001 - 任何失败都报错，不降级
             _record_usage(usage, quota_state["call_id"])
             st.session_state["chart_reader_gen_count"] = count + 1
-            detail = str(exc).strip() or exc.__class__.__name__
-            st.error("读图解析失败：%s" % detail[:200])
+            from modules.vision_transport import VisionError
+            st.error(str(exc) if isinstance(exc, VisionError) else "未能取得完整的读图结果，请先核对用量。")
             spent = int(usage.get("completion") or 0)
             st.caption("本次尝试可能消耗服务商用量%s，实际费用以账单为准。"
                        "原图已保留，未自动重发。"
@@ -228,7 +226,8 @@ def _accept_background_result(store, job):
         if not frozen:
             st.session_state["chart_reader_job_notice"] += " 原图仅保存在原会话内存中，请重新上传相同原图恢复图面核对。"
     else:
-        st.session_state["chart_reader_job_notice"] = "本次任务未返回可用正文，已保留用量或未知用量预留；原图仍可用于后续核查。"
+        reason = job.get("failure_notice") or "本次任务未返回可用正文。"
+        st.session_state["chart_reader_job_notice"] = reason + "未自动重发，请核对用量。"
     job["acknowledged"] = True
     store.save(_vision_owner(), job)
     st.session_state.pop("chart_reader_job_id", None)
@@ -293,7 +292,7 @@ def _start_background_generation(cfg, images, note):
 @st.fragment(run_every="4s")
 def _render_background_progress():
     from modules.ai_narrative import resolve_vision_config
-    from modules.vision_service import JobStore, ACTIVE_STATES, WAIT_SECONDS, PROFILES
+    from modules.vision_service import JobStore, ACTIVE_STATES, WAIT_SECONDS
     call_id = st.session_state.get("chart_reader_job_id")
     if not call_id or not _vision_owner():
         return
@@ -305,11 +304,11 @@ def _render_background_progress():
         return
     with st.container(border=True):
         st.markdown("#### 解读进度")
-        st.caption(PROFILES[job["profile"]]["label"])
+        st.caption(job["model"])
         manual = st.button("查看最新进度", key="chart_reader_poll_job", disabled=not job.get("response_id"))
         age = max(0, time.time() - job["created_at"])
         if job["status"] in ACTIVE_STATES and job.get("response_id") and (age < WAIT_SECONDS or manual):
-            cfg = resolve_vision_config(profile=job["profile"])
+            cfg = resolve_vision_config(profile=job["profile"], for_poll=True)
             if cfg:
                 job = store.poll(_vision_owner(), call_id, cfg)
         if job["status"] not in ACTIVE_STATES:
@@ -408,7 +407,7 @@ def render_chart_reader_tab():
         with right:
             st.selectbox("解读模型", list(PROFILES), format_func=lambda key: PROFILES[key]["label"],
                          key="chart_reader_model_profile")
-            st.caption("Qwen 为默认解读；可选 Terra xhigh，专业形势图和多图综合可选 Sol high。")
+            st.caption("默认使用 DeepSeek Flash。选择 GPT-6.3 Astra 后可在后台解读并查看进度。")
             st.markdown("#### 解读关注点")
             if "chart_reader_note" not in st.session_state:
                 st.session_state["chart_reader_note"] = st.session_state.get("chart_reader_note_saved", "")
@@ -431,14 +430,17 @@ def render_chart_reader_tab():
                     st.markdown(_SETUP_HINT)
             if daily_blocked:
                 st.warning("今日额度暂不可用；若存在待结算请求，请等待结算完成。")
-            disabled = not cfg or not ok_images or bool(total_error) or daily_blocked or remaining <= 0 or bool(st.session_state.get("chart_reader_job_id"))
+            if cfg and not quota_state:
+                st.warning("暂时无法核对配额，请稍后重试。")
+            disabled = not cfg or not quota_state or not ok_images or bool(total_error) or daily_blocked or remaining <= 0 or bool(st.session_state.get("chart_reader_job_id"))
             st.caption("点击生成后，图片及补充说明将发送至所选模型的服务商。")
             if st.button("生成读图解析", key="chart_reader_generate", type="primary", icon=":material/auto_awesome:",
                          disabled=disabled, width="stretch"):
                 _generate(cfg, ok_images, note)
             with st.expander("额度与图片提交详情"):
                 st.caption(f"本会话已尝试 {count}/{MAX_GENERATIONS_PER_SESSION} 次，剩余 {remaining} 次。就绪图片 {len(ok_images)} 张。")
-                st.caption(f"提交合计约 {sum(i['new_kb'] for i in ok_images)} KiB，估算图像 token ≈ {estimate_image_tokens(ok_images)}。")
+                label = "图像 token 上限" if selected_profile == "deepseek" else "图像 token 粗估"
+                st.caption(f"提交合计约 {sum(i['new_kb'] for i in ok_images)} KiB，{label} {estimate_image_tokens(ok_images, selected_profile):,}。")
                 st.caption("失败调用也可能消耗服务商用量；以返回的实际用量和服务端结算为准。")
                 total_usage = st.session_state.get("chart_reader_usage_total") or {}
                 if total_usage:

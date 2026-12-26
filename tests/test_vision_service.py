@@ -1,7 +1,6 @@
 """Offline tests of selected profiles, single-submission jobs and the workbench UI."""
 import io
 import json
-from pathlib import Path
 from unittest.mock import Mock
 
 from PIL import Image
@@ -16,7 +15,7 @@ from modules.ai_report_model import SECTION_TITLES
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "offline-test-key")
-    monkeypatch.setenv("BASELINE_VISION_API_KEY", "offline-qwen-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "offline-deepseek-key")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.setattr(requests.Session, "request", Mock(side_effect=AssertionError("Real HTTP blocked in offline test")))
 
@@ -53,28 +52,29 @@ def completed(chars=900, invalid_ref=False, status="completed"):
         "total_tokens": 300, "output_tokens_details": {"reasoning_tokens": 120}})
 
 
-@pytest.mark.parametrize("profile,model,effort", [("terra", "gpt-6.1-terra", "xhigh"), ("sol", "gpt-6.1-sol", "high")])
-def test_profile_maps_to_exact_model_and_effort(profile, model, effort):
-    cfg = ai_narrative.resolve_vision_config(profile=profile)
-    assert (cfg["model"], cfg["reasoning_effort"], cfg["output_cap"]) == (model, effort, 32768)
+def test_astra_maps_to_exact_model_and_effort():
+    cfg = ai_narrative.resolve_vision_config(profile="astra")
+    assert (cfg["model"], cfg["reasoning_effort"], cfg["output_cap"]) == ("gpt-6.3-astra", "high", 32768)
     assert cfg["base_url"] == "https://api.openai.com/v1" and cfg["read_timeout_seconds"] == 180
 
 
-def test_openai_credentials_never_fall_back_to_qwen(tmp_path, monkeypatch):
+def test_credentials_never_fall_back_to_other_providers(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY")
-    fake = {"LLM_VISION_MODEL": "qwen3.8-flash", "LLM_VISION_API_KEY": "qwen-only", "LLM_VISION_BASE_URL": "https://dashscope.aliyuncs.com"}
-    assert svc.resolve_config("terra", secret_getter=fake.get, env_path=tmp_path / "absent") is None
+    monkeypatch.delenv("DEEPSEEK_API_KEY")
+    old = {"LLM_VISION_MODEL": "qwen3.8-flash", "LLM_VISION_API_KEY": "old-key",
+           "QWEN_VISION_API_KEY": "old-key", "BASELINE_VISION_API_KEY": "old-key", "LLM_API_KEY": "text-only"}
+    for profile, other in [("astra", "DEEPSEEK_API_KEY"), ("deepseek", "OPENAI_API_KEY")]:
+        assert svc.resolve_config(profile, secret_getter={**old, other: "other-key"}.get, env_path=False) is None
     path = tmp_path / ".env.local"
-    path.write_text("OPENAI_API_KEY=local-test-key\nBASELINE_VISION_API_KEY=qwen-only\n")
-    cfg = svc.resolve_config("terra", env_path=path)
-    assert cfg["api_key"] == "local-test-key" and cfg["model"] == "gpt-6.1-terra"
-    assert svc.resolve_config("terra", secret_getter={"OPENAI_API_KEY": "secret-test-key"}.get, env_path=path)["api_key"] == "secret-test-key"
+    path.write_text("OPENAI_API_KEY=local-test-key\nDEEPSEEK_API_KEY=local-deepseek\n")
+    assert svc.resolve_config("astra", env_path=path)["api_key"] == "local-test-key"
+    assert svc.resolve_config("deepseek", env_path=path)["api_key"] == "local-deepseek"
+    assert svc.resolve_config("astra", secret_getter={"OPENAI_API_KEY": "secret-test-key"}.get, env_path=path)["api_key"] == "secret-test-key"
 
 
-@pytest.mark.parametrize("profile", ["terra", "sol"])
-def test_submission_is_reserved_durably_and_never_repeated(tmp_path, monkeypatch, images, profile):
+def test_submission_is_reserved_durably_and_never_repeated(tmp_path, monkeypatch, images):
     store, calls = svc.JobStore(tmp_path), []
-    cfg = svc.resolve_config(profile)
+    cfg = svc.resolve_config("astra")
     def post(url, **kwargs):
         calls.append(kwargs["json"])
         job = store.load("u1", "call1")
@@ -101,7 +101,7 @@ def test_restart_retrieves_same_response_after_temporary_get_error(tmp_path, mon
     post = Mock(return_value=Response())
     monkeypatch.setattr(requests, "post", post)
     store = svc.JobStore(tmp_path)
-    cfg = svc.resolve_config("terra")
+    cfg = svc.resolve_config("astra")
     store.submit("u1", "call1", cfg, svc.build_prompt(images), images, 2000, "fp")
     restored = svc.JobStore(tmp_path)
     assert restored.waiting("u1")[0]["response_id"] == "resp_offline"
@@ -121,10 +121,10 @@ def test_restart_retrieves_same_response_after_temporary_get_error(tmp_path, mon
 def test_unknown_submission_retains_job_without_resubmitting(tmp_path, monkeypatch, images):
     monkeypatch.setattr(requests, "post", Mock(side_effect=requests.Timeout("offline-test-key")))
     store = svc.JobStore(tmp_path)
-    job = store.submit("u1", "call1", svc.resolve_config("terra"), svc.build_prompt(images), images, 2000, "fp")
+    job = store.submit("u1", "call1", svc.resolve_config("astra"), svc.build_prompt(images), images, 2000, "fp")
     assert job["status"] == "unknown" and job["usage"] == {} and not job["settled"]
     assert store.waiting("u1") and "offline-test-key" not in next(tmp_path.rglob("*.json")).read_text(encoding="utf-8")
-    assert store.poll("u1", "call1", svc.resolve_config("terra"))["response_id"] is None
+    assert store.poll("u1", "call1", svc.resolve_config("astra"))["response_id"] is None
 
 
 @pytest.mark.parametrize("chars,invalid_ref,status,contract", [
@@ -135,7 +135,7 @@ def test_unknown_submission_retains_job_without_resubmitting(tmp_path, monkeypat
 def test_output_validation_preserves_known_usage_without_paid_repair(tmp_path, monkeypatch, images, chars, invalid_ref, status, contract):
     post = Mock(return_value=completed(chars, invalid_ref, status))
     monkeypatch.setattr(requests, "post", post)
-    job = svc.JobStore(tmp_path).submit("u1", "call1", svc.resolve_config("terra"), svc.build_prompt(images), images, 3000, "fp")
+    job = svc.JobStore(tmp_path).submit("u1", "call1", svc.resolve_config("astra"), svc.build_prompt(images), images, 3000, "fp")
     assert job["output_contract"] == contract and job["usage"]["total"] == 300
     assert post.call_count == 1
 
@@ -147,8 +147,7 @@ def test_missing_or_inconsistent_usage_stays_unknown(usage):
     assert svc.normalize_usage(usage) == {}
 
 
-@pytest.mark.parametrize("profile", ["terra", "sol"])
-def test_ui_selection_generation_retrieval_and_render_do_not_duplicate_calls(tmp_path, monkeypatch, images, profile):
+def test_ui_selection_generation_retrieval_and_render_do_not_duplicate_calls(tmp_path, monkeypatch, images):
     import db
     from streamlit.testing.v1 import AppTest
     original_store = svc.JobStore
@@ -167,20 +166,19 @@ def test_ui_selection_generation_retrieval_and_render_do_not_duplicate_calls(tmp
     at.session_state["chart_reader_images"] = images
     at.run()
     assert not at.exception
-    assert at.selectbox(key="chart_reader_model_profile").value == "qwen"
-    assert any("Qwen" in v for v in at.selectbox(key="chart_reader_model_profile").options)
-    at.selectbox(key="chart_reader_model_profile").select("sol").run()
+    selector = at.selectbox(key="chart_reader_model_profile")
+    assert selector.value == "deepseek" and selector.options == ["DeepSeek Flash（默认）", "GPT-6.3 Astra"]
+    selector.select("astra").run()
     assert post.call_count == 0 and begin.call_count == 0
-    at.selectbox(key="chart_reader_model_profile").select(profile).run()
     at.button(key="chart_reader_generate").click().run()
     assert not at.exception and post.call_count == 1 and begin.call_count == 1
-    assert post.call_args.kwargs["json"]["model"] == svc.PROFILES[profile]["model"]
+    assert post.call_args.kwargs["json"]["model"] == svc.PROFILES["astra"]["model"]
     assert at.button(key="chart_reader_generate").disabled
-    at.selectbox(key="chart_reader_model_profile").select("terra" if profile == "sol" else "sol").run()
+    at.selectbox(key="chart_reader_model_profile").select("deepseek").run()
     get.return_value = completed()
     at.button(key="chart_reader_poll_job").click().run()
     assert not at.exception
-    assert svc.PROFILES[profile]["model"] in at.session_state["chart_reader_meta"]["scope"]
+    assert svc.PROFILES["astra"]["model"] in at.session_state["chart_reader_meta"]["scope"]
     assert at.session_state["chart_reader_result"]["structured"]
     assert at.session_state["chart_reader_usage_total"]["total"] == 300
     assert at.session_state["chart_reader_report_images"][0]["data_bytes"] == images[0]["data_bytes"]
@@ -200,20 +198,21 @@ def test_denied_quota_prevents_any_generation(tmp_path, monkeypatch, images):
     monkeypatch.setattr(db, "begin_vision_call", lambda: None)
     post = Mock(side_effect=AssertionError("No paid request without a reservation"))
     monkeypatch.setattr(requests, "post", post)
-    chart_reader._generate(svc.resolve_config("terra"), images, "")
+    chart_reader._generate(svc.resolve_config("astra"), images, "")
     assert post.call_count == 0
 
 
-def test_qwen_is_default_and_uses_independent_credentials():
+def test_deepseek_is_default_and_uses_independent_credentials():
     cfg = svc.resolve_config()
-    assert svc.DEFAULT_PROFILE == "qwen"
-    assert cfg["model"] == "qwen3.8-flash" and cfg["api_key"] == "offline-qwen-key"
-    assert cfg["base_url"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert svc.DEFAULT_PROFILE == "deepseek"
+    assert cfg["model"] == "deepseek-flash" and cfg["api_key"] == "offline-deepseek-key"
+    assert cfg["base_url"] == "https://api.deepseek.com"
     assert cfg["api_format"] == "chat_completions" and cfg["stream"]
-    assert svc.resolve_config("terra")["api_key"] == "offline-test-key"
+    assert chart_reader.estimate_image_tokens([{"width": 1600, "height": 1600}] * 5, "deepseek") == 5120
+    assert svc.resolve_config("astra")["api_key"] == "offline-test-key"
 
 
-class QwenResponse:
+class DeepSeekResponse:
     status_code = 200
     text = ""
     def __init__(self, finish="stop", end=True): self.finish, self.end = finish, end
@@ -221,19 +220,32 @@ class QwenResponse:
     def close(self): pass
     def iter_lines(self, **kwargs):
         yield b'data: {"choices":[{"delta":{"reasoning_content":"INTERNAL_REASONING_NEVER_STORE"}}]}'
-        yield ("data: " + json.dumps({"choices": [{"delta": {"content": visible_text()}, "finish_reason": self.finish}]})).encode()
-        yield b'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":200,"total_tokens":300,"completion_tokens_details":{"reasoning_tokens":120}}}'
+        yield ("data: " + json.dumps({"choices": [{"delta": {"content": visible_text()}}]})).encode()
+        final = {"choices": [{"delta": {}, "finish_reason": self.finish}],
+                 "usage": {"prompt_tokens": 100, "completion_tokens": 200, "total_tokens": 300,
+                           "completion_tokens_details": {"reasoning_tokens": 120}}}
+        yield ("data: " + json.dumps(final)).encode()
         if self.end: yield b'data: [DONE]'
 
 
+def test_deepseek_usage_missing_total_and_malformed_counts():
+    counts = {"prompt_tokens": 1120, "completion_tokens": 810, "completion_tokens_details": {"reasoning_tokens": 110}}
+    assert ai_narrative._normalize_usage(counts) == {
+        "prompt": 1120, "completion": 810, "total": 1930, "reasoning": 110,
+    }
+    for changes in ({"total_tokens": 0}, {"completion_tokens": -1}, {"prompt_tokens": True},
+                    {"total_tokens": "unknown"}, {"completion_tokens_details": {"reasoning_tokens": 811}}):
+        assert ai_narrative._normalize_usage({**counts, **changes}) == {}
+
+
 @pytest.mark.parametrize("finish,end,ok", [("stop",True,True), ("length",True,False), ("stop",False,False)])
-def test_qwen_stream_preserves_usage_and_never_resubmits(monkeypatch, finish, end, ok):
-    post = Mock(return_value=QwenResponse(finish, end))
+def test_deepseek_stream_preserves_usage_and_never_resubmits(monkeypatch, finish, end, ok):
+    post = Mock(return_value=DeepSeekResponse(finish, end))
     monkeypatch.setattr(requests, "post", post)
     usage = {}
     def call():
-        return ai_narrative.call_vision_llm("JSON", ["data:image/png;base64,AAAA"], "offline-qwen-key",
-            "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-flash", 32768, usage, stream=True, read_timeout=180)
+        return ai_narrative.call_vision_llm("JSON", ["data:image/png;base64,AAAA"], "offline-deepseek-key",
+            "https://api.deepseek.com", "deepseek-flash", 32768, usage, stream=True, read_timeout=180)
     if ok:
         assert "INTERNAL_REASONING_NEVER_STORE" not in call()
     else:
@@ -243,16 +255,43 @@ def test_qwen_stream_preserves_usage_and_never_resubmits(monkeypatch, finish, en
     assert post.call_args.kwargs["json"]["stream_options"] == {"include_usage": True}
 
 
-def test_qwen_default_generation_uses_qwen_without_openai_call(tmp_path, monkeypatch, images):
+def test_long_stream_reaches_receipt_without_storing_reasoning(monkeypatch):
+    from modules import vision_transport as vt
+
+    class LongResponse(DeepSeekResponse):
+        def iter_lines(self, **kwargs):
+            line = b'data: {"model":"fixture","choices":[{"delta":{"reasoning_content":"' + b'x' * 240 + b'"}}]}'
+            assert len(line) * 15000 > 4_000_000
+            for _ in range(15000):
+                yield line
+            yield from super().iter_lines(**kwargs)
+
+    usage, receipt = {}, {}
+    result = vt._consume_vision_stream(LongResponse(), usage, receipt=receipt)
+    assert result["choices"][0]["message"]["content"] == visible_text()
+    assert receipt == {"returned_model": "fixture", "usage": result["usage"]}
+    assert usage["total"] == receipt["usage"]["total_tokens"] == 300
+    # A rejected body can still have a billable usage receipt.
+    monkeypatch.setattr(vt, "_MAX_VISIBLE_BYTES", 8)
+    usage.clear()
+    with pytest.raises(vt.VisionError, match="可见正文"):
+        vt._consume_vision_stream(DeepSeekResponse(), usage)
+    assert usage["total"] == 300
+    monkeypatch.setattr(vt, "_MAX_STREAM_BYTES", 20)
+    with pytest.raises(vt.VisionError, match="流式传输量"):
+        vt._consume_vision_stream(DeepSeekResponse(), {})
+
+
+def test_default_generation_uses_deepseek_without_openai_call(tmp_path, monkeypatch, images):
     import db
     from streamlit.testing.v1 import AppTest
     original_store = svc.JobStore
     monkeypatch.setattr(svc, "JobStore", lambda: original_store(tmp_path))
     monkeypatch.setattr(db, "get_vision_quota", lambda: {"calls_remaining": 10, "tokens_remaining": 80000})
-    monkeypatch.setattr(db, "begin_vision_call", lambda: {"allowed": True, "call_id": "qwen-ui", "reserved_tokens": 80000})
+    monkeypatch.setattr(db, "begin_vision_call", lambda: {"allowed": True, "call_id": "deepseek-ui", "reserved_tokens": 80000})
     settle = Mock(return_value={"ok": True})
     monkeypatch.setattr(db, "record_vision_usage", settle)
-    post = Mock(return_value=QwenResponse())
+    post = Mock(return_value=DeepSeekResponse())
     monkeypatch.setattr(requests, "post", post)
     at = AppTest.from_string("from modules.chart_reader import render_chart_reader_tab\nrender_chart_reader_tab()", default_timeout=30)
     at.session_state["auth_user"] = {"id": "u1"}
@@ -260,10 +299,16 @@ def test_qwen_default_generation_uses_qwen_without_openai_call(tmp_path, monkeyp
     at.run()
     at.button(key="chart_reader_generate").click().run()
     assert not at.exception
-    assert at.session_state["chart_reader_result_profile"] == "qwen"
-    assert "qwen3.8-flash" in at.session_state["chart_reader_meta"]["scope"]
-    assert post.call_count == 1 and post.call_args.args[0].startswith("https://dashscope.aliyuncs.com/")
-    assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer offline-qwen-key"
+    assert at.session_state["chart_reader_result_profile"] == "deepseek"
+    assert "deepseek-flash" in at.session_state["chart_reader_meta"]["scope"]
+    assert at.session_state["chart_reader_result"]["structured"]
+    assert post.call_count == 1 and post.call_args.args[0] == "https://api.deepseek.com/chat/completions"
+    payload = post.call_args.kwargs["json"]
+    assert payload["model"] == "deepseek-flash" and payload["response_format"] == {"type": "json_object"}
+    assert "temperature" not in payload and payload["stream"]
+    content = payload["messages"][1]["content"]
+    assert "800—2000" in content[0]["text"] and content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer offline-deepseek-key"
     assert at.session_state["chart_reader_usage_total"]["total"] == 300
     at.run()
     assert post.call_count == 1 and settle.call_count == 1

@@ -23,9 +23,9 @@ async def _payload(request):
     return data
 
 
-def _config(profile):
+def _config(profile, *, for_poll=False):
     try:
-        return service.resolve_config(profile, secret_getter=secret, env_path=False)
+        return service.resolve_config(profile, secret_getter=secret, env_path=False, for_poll=for_poll)
     except ValueError:
         return None
 
@@ -92,7 +92,8 @@ def _accept(session, job, images):
         }
         state["vision_frozen"] = images if _matching_sources(images, job["sources"]) else []
     else:
-        notices.append("本次未取得可用正文，未自动重发。已有的上次结果仍保留。")
+        notices.append(job.get("failure_notice") or "本次未取得可用正文。")
+        notices.append("未自动重发。" + ("已保留上次结果。" if state.get("vision_result") else ""))
     state["vision_notice"] = " ".join(notices)
 
 
@@ -113,7 +114,7 @@ def _recover(session, *, poll=False, acknowledge=None):
             call_id = job["call_id"]
             if job["status"] in service.ACTIVE_STATES and not job.get("acknowledged"):
                 if job.get("response_id"):
-                    if poll and (cfg := _config(job["profile"])):
+                    if poll and (cfg := _config(job["profile"], for_poll=True)):
                         job = store.poll(session.uid, call_id, cfg)
                     if job["status"] in service.ACTIVE_STATES:
                         return {"status": "running", "profile": job["profile"],
@@ -145,8 +146,10 @@ def _status(session, poll=False, acknowledge=None):
     if result and result["profile"] == state.get("vision_profile"):
         result = {**result, "unchanged": result["fingerprint"] == reports.input_fingerprint(
             images, state.get("vision_note", ""))}
+    selected = state.get("vision_profile")
     return {
-        "profiles": profiles, "profile": state.get("vision_profile", service.DEFAULT_PROFILE),
+        "profiles": profiles, "profile": selected if selected in profiles else service.DEFAULT_PROFILE,
+        "deepseekImageLimit": charts.DEEPSEEK_IMAGE_TOKEN_LIMIT,
         "note": state.get("vision_note", ""), "pending": pending, "quota": quota,
         "key": state.setdefault("vision_key", secrets.token_hex(16)),
         "attempts": state.get("vision_attempts", 0), "maxAttempts": charts.MAX_GENERATIONS_PER_SESSION,
@@ -256,7 +259,7 @@ def _generate(session, data):
     if count >= charts.MAX_GENERATIONS_PER_SESSION:
         raise HTTPException(429, "本次会话读图次数已用完。")
     prompt = service.build_prompt(images, note)
-    estimate = charts.estimate_image_tokens(images) + len(prompt.encode("utf-8")) + 800
+    estimate = charts.estimate_image_tokens(images, profile) + len(prompt.encode("utf-8")) + 800
     reservation = _rpc(session.client, "begin_vision_call")
     allowed, message = charts.quota_allows(reservation)
     if not allowed:
@@ -277,19 +280,22 @@ def _generate(session, data):
             # A checkpoint can fail after acceptance. Never retry the paid POST.
             state["vision_notice"] = "提交结果待确认，保留预留预算，请核对原任务。"
     else:
-        usage, text = {}, ""
+        usage, text, failure = {}, "", ""
         try:
             text = transport.call_vision_llm(
                 prompt, [charts.image_to_data_url(i["data_bytes"], i["mime"]) for i in images],
                 cfg["api_key"], base_url=cfg["base_url"], model=cfg["model"],
                 max_tokens=cap, usage_out=usage, stream=True, read_timeout=service.WAIT_SECONDS)
+        except transport.VisionError as exc:
+            failure = str(exc)
         except Exception:
             # No upstream error body or reasoning text is returned to the browser.
-            pass
+            failure = "未能取得完整的读图结果，请先核对用量。"
         if not _settle(session, call_id, usage):
             state["vision_unpaid"] = (call_id, usage)
         _accept(session, {"call_id": call_id, "status": "completed" if text else "failed",
-                          "text": text, "usage": usage, "profile": profile, "model": cfg["model"],
+                          "text": text, "usage": usage, "failure_notice": failure,
+                          "profile": profile, "model": cfg["model"],
                           "fingerprint": fingerprint, "sources": _sources(images)}, images)
     return _status(session)
 

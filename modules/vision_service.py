@@ -1,4 +1,4 @@
-"""OpenAI vision profiles and durable, single-submission background jobs.
+"""Vision profiles and durable, single-submission OpenAI background jobs.
 
 Images remain in memory. Journals contain response IDs, visible reports and usage,
 never credentials, image bytes or internal reasoning text. Retrieval never generates.
@@ -14,21 +14,27 @@ import time
 
 import requests
 
+from modules.vision_transport import DEEPSEEK_MODEL, DEFAULT_BASE_URL, rejection_message
+
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = {
-    "qwen": {"label": "Qwen3.8 Flash（默认）", "model": "qwen3.8-flash", "reasoning_effort": "native"},
-    "terra": {"label": "GPT-6.1 Terra", "model": "gpt-6.1-terra", "reasoning_effort": "xhigh"},
-    "sol": {"label": "GPT-6.1 Sol（专业增强）", "model": "gpt-6.1-sol", "reasoning_effort": "high"},
+    "deepseek": {"label": "DeepSeek Flash（默认）", "model": DEEPSEEK_MODEL, "reasoning_effort": "native"},
+    "astra": {"label": "GPT-6.3 Astra", "model": "gpt-6.3-astra", "reasoning_effort": "high"},
 }
-DEFAULT_PROFILE = "qwen"
+DEFAULT_PROFILE = "deepseek"
+# Old response IDs can still be retrieved with the original OpenAI model and endpoint.
+_RETIRED_MODELS = {"terra": "gpt-6.1-terra", "sol": "gpt-6.1-sol"}
 OUTPUT_CAP = 32768
 WAIT_SECONDS = 180
 ACTIVE_STATES = {"reserved", "submitting", "queued", "in_progress", "unknown"}
 RESPONSE_ID = re.compile(r"resp_[A-Za-z0-9_-]{1,200}\Z")
 
 
-def resolve_config(profile=DEFAULT_PROFILE, secret_getter=None, env_path=None):
-    if profile not in PROFILES:
+def resolve_config(profile=DEFAULT_PROFILE, secret_getter=None, env_path=None, *, for_poll=False):
+    spec = PROFILES.get(profile)
+    if for_poll and profile in _RETIRED_MODELS:
+        spec = {"model": _RETIRED_MODELS[profile]}
+    if not spec:
         raise ValueError("未知读图模型选项")
     def setting(name):
         value = os.environ.get(name, "")
@@ -45,18 +51,11 @@ def resolve_config(profile=DEFAULT_PROFILE, secret_getter=None, env_path=None):
                 if sep and field.strip() == name:
                     return value.strip().strip("\"'")
         return ""
-    if profile == "qwen":
-        legacy_qwen = setting("LLM_VISION_MODEL").startswith("qwen")
-        key = (setting("QWEN_VISION_API_KEY") or setting("BASELINE_VISION_API_KEY")
-               or (setting("LLM_VISION_API_KEY") if legacy_qwen else "")
-               or local_value("QWEN_VISION_API_KEY") or local_value("BASELINE_VISION_API_KEY"))
+    if profile == "deepseek":
+        key = setting("DEEPSEEK_API_KEY") or local_value("DEEPSEEK_API_KEY")
         if not key:
             return None
-        base_url = (setting("QWEN_VISION_BASE_URL") or (setting("LLM_VISION_BASE_URL") if legacy_qwen else "")
-                    or "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        if not base_url.startswith("https://"):
-            raise ValueError("Qwen服务地址必须使用HTTPS")
-        return {**PROFILES[profile], "profile": profile, "api_key": key, "base_url": base_url.rstrip("/"),
+        return {**spec, "profile": profile, "api_key": key, "base_url": DEFAULT_BASE_URL,
                 "api_format": "chat_completions", "output_cap": OUTPUT_CAP, "stream": True,
                 "read_timeout_seconds": WAIT_SECONDS}
     key = setting("OPENAI_API_KEY") or local_value("OPENAI_API_KEY")
@@ -65,7 +64,7 @@ def resolve_config(profile=DEFAULT_PROFILE, secret_getter=None, env_path=None):
     base_url = setting("OPENAI_BASE_URL") or "https://api.openai.com/v1"
     if not base_url.startswith("https://"):
         raise ValueError("OpenAI 服务地址必须使用 HTTPS")
-    return {**PROFILES[profile], "profile": profile, "api_key": key,
+    return {**spec, "profile": profile, "api_key": key,
             "base_url": base_url.rstrip("/"), "api_format": "responses_background",
             "output_cap": OUTPUT_CAP, "read_timeout_seconds": WAIT_SECONDS}
 
@@ -137,10 +136,9 @@ def _apply_response(job, data):
     if job.get("response_id") and data["id"] != job["response_id"]:
         raise ValueError("返回的任务编号与原请求不一致")
     job.update(response_id=data["id"], status=data["status"], updated_at=time.time(), last_error="")
-    usage = normalize_usage(data.get("usage"))
-    if usage:
-        job["usage"] = usage
     if job["status"] in {"completed", "incomplete", "failed", "cancelled"}:
+        # A progress update may contain partial usage. Only a final count can settle the job.
+        job["usage"] = normalize_usage(data.get("usage"))
         job["text"] = "\n".join(
             p["text"] for item in data.get("output", []) if isinstance(item, dict) and item.get("type") == "message"
             for p in item.get("content", []) if isinstance(p, dict) and p.get("type") == "output_text" and isinstance(p.get("text"), str)
@@ -195,6 +193,8 @@ class JobStore:
         from modules.ai_report_model import freeze_images
         from modules.vision_transport import _VISION_SYSTEM_PROMPT
         from modules.chart_core import image_to_data_url
+        if cfg["profile"] not in PROFILES or cfg["api_format"] != "responses_background":
+            raise ValueError("所选模型不支持新建后台任务")
         cap = min(int(max_tokens), OUTPUT_CAP)
         if cap <= 0 or not 1 <= len(images) <= 5:
             raise ValueError("本次输出预算或图片数量无效")
@@ -223,6 +223,11 @@ class JobStore:
                 headers={"Authorization": "Bearer " + cfg["api_key"]}, json=payload,
                 timeout=(10, WAIT_SECONDS), allow_redirects=False)
             job["request_id"] = response.headers.get("x-request-id", "")[:160]
+            if reason := rejection_message(response.status_code):
+                # An explicit rejection has no response ID to poll. Usage stays unknown.
+                job.update(status="failed", failure_notice=reason, updated_at=time.time())
+                self.save(owner, job)
+                return job
             data = _read_response(response)
             # Persist the response ID before interpretation of usage or visible output.
             job["response_id"] = data["id"]

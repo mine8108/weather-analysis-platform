@@ -105,8 +105,9 @@ def test_era5_variable_check_is_documented_and_present():
 
 def test_secrets_example_lists_vision_keys():
     text = _read(".streamlit/secrets.toml.example")
-    for key in ("LLM_VISION_MODEL", "LLM_VISION_API_KEY", "LLM_VISION_BASE_URL"):
+    for key in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"):
         assert key in text, key
+    assert "QWEN_VISION_API_KEY" not in text and "LLM_VISION_MODEL" not in text
     assert "LLM_VISION_MAX_TOKENS" not in text
     assert "回落到 LLM_MODEL" in text or "回落到 `LLM_MODEL`" in text
 

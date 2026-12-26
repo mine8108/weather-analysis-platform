@@ -6,9 +6,7 @@
   ``display_report``：把模型输出渲染为报告卡片，并导出 .docx（含原图）与 .md。
 
 设计约束：
-- 视觉模型密钥走 ``st.secrets``，绝不进代码与前端。
-- ``LLM_VISION_MODEL`` 未配置即视为「未配置」，**不回落** ``LLM_MODEL``：默认的
-  ``deepseek-chat`` 无视觉能力，回落会造成「配了却一直失败」的隐性故障。
+- 工作台按所选模型读取独立的服务端密钥，不回落到文本模型。
 - 调用失败**不做文本降级**：文本模型读不了图，编造摘要等同幻觉。失败由调用方
   展示可读错误并保留原图，本模块只抛异常，不产出替代文本。
 """
@@ -37,14 +35,14 @@ def _secret(name, default=""):
     return default if value is None else value
 
 
-def resolve_vision_config(profile=None):
-    """解析视觉模型配置。传profile时使用工作台的Qwen/Terra/Sol档位。
+def resolve_vision_config(profile=None, *, for_poll=False):
+    """解析视觉模型配置。传 profile 时使用工作台的模型选项。
 
     不传profile时保留旧接口行为：模型名须显式配置LLM_VISION_MODEL。
     """
     if profile is not None:
         from modules.vision_service import resolve_config
-        return resolve_config(profile, secret_getter=_secret)
+        return resolve_config(profile, secret_getter=_secret, for_poll=for_poll)
     # Legacy integrations may still explicitly request their former provider.
     # The workbench always passes the selected vision profile.
     model = str(_secret("LLM_VISION_MODEL") or "").strip()

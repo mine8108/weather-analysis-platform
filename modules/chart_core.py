@@ -43,6 +43,8 @@ MAX_GENERATIONS_PER_SESSION = 10
 
 # 单次输出预算要留给 prompt 与估算误差的余量
 SAFETY_MARGIN_TOKENS = 2000
+# https://api-docs.deepseek.com/guides/vision/ (Token Usage, after provider resizing)
+DEEPSEEK_IMAGE_TOKEN_LIMIT = 1024
 
 # 用量记账字段。与 ai_narrative._normalize_usage 的键保持一致。
 USAGE_KEYS = ("prompt", "completion", "reasoning", "total")
@@ -193,8 +195,10 @@ def check_total_size(images):
     return None
 
 
-def estimate_image_tokens(images):
-    """粗略估算图像 token 数（按 宽×高/750，取整到百），用于生成前的成本可见。"""
+def estimate_image_tokens(images, profile=None):
+    """Flash 按官方单图上界留预算，其他模型沿用像素粗估。结算只用返回的用量。"""
+    if profile == "deepseek":
+        return len(images) * DEEPSEEK_IMAGE_TOKEN_LIMIT
     total = 0
     for item in images:
         width = int(item.get("width") or 0)
@@ -241,10 +245,14 @@ def format_usage(usage):
 
 def quota_allows(state, user_key=""):
     """返回是否允许调用及原因；预留失败时停止付费请求。"""
-    if state:
-        if state.get("allowed") and state.get("call_id") and state.get("reserved_tokens", 0) > 0:
+    if isinstance(state, dict) and state:
+        reserved = state.get("reserved_tokens")
+        if (state.get("allowed") is True and isinstance(state.get("call_id"), str)
+                and state["call_id"].strip() and type(reserved) is int and reserved > 0):
             return True, ""
-        return False, str(state.get("message") or "今日读图配额已用完。")
+        if state.get("allowed") is False:
+            return False, str(state.get("message") or "今日读图配额已用完。")
+        return False, "未取得有效的读图预算，本次未发起模型请求。"
     return False, "配额服务暂不可用，本次未发起模型请求，请稍后重试。"
 
 

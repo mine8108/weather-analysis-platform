@@ -130,7 +130,7 @@ export async function renderVision(root) {
       <section class="panel stack">
         <h2>解读设置</h2>
         <label>解读模型<select class="v-profile">${Object.entries(data.profiles).map(([key, profile]) =>
-          `<option value="${esc(key)}">${esc(profile.label)}${profile.ready ? '' : ' · 未配置'}</option>`).join('')}</select></label>
+          `<option value="${esc(key)}">${esc(profile.label)}${profile.ready || state.offline ? '' : ' · 未配置'}</option>`).join('')}</select></label>
         <label>解读关注点<textarea maxlength="500" rows="4" placeholder="例如，关注 500 hPa 形势图中的槽脊位置及其演变。"></textarea></label>
         <div class="v-quota"></div>
         <p class="muted v-hint"></p>
@@ -142,7 +142,7 @@ export async function renderVision(root) {
     <div class="v-result stack"></div>
     <details class="panel"><summary>读图范围与使用说明</summary>
       <p>可上传天气图、卫星云图、雷达回波和模式形势图。请保留图例、时次、层次和单位，便于逐项核查。</p>
-      <p>默认使用 Qwen，可选 Terra xhigh、Sol high。配置由服务端管理。后台任务只取回同一次结果，获取失败时可手动刷新。</p>
+      <p>默认使用 DeepSeek Flash，也可选择 GPT-6.3 Astra。每次只将图片发送给所选服务商。Astra 在后台解读，刷新进度只会取回原任务。</p>
       <p>图片长边至少 200 像素，最多 1,600 万像素。超过 1,600 像素的长边会等比例缩小。计费以服务商提供的实际用量为准，未知用量会保留整笔预算。</p>
     </details>
   </div>`;
@@ -150,17 +150,23 @@ export async function renderVision(root) {
   const drop = $('.v-drop'), input = $('input[type=file]'), generate = $('.v-generate');
   const profile = $('.v-profile'), note = $('textarea'), progress = $('.v-progress');
   const gallery = $('.v-gallery'), clear = $('.v-clear'), result = $('.v-result');
-  profile.value = drafts.vision?.profile ?? data.profile;
+  const draftProfile = drafts.vision?.profile;
+  profile.value = data.profiles[draftProfile] ? draftProfile : data.profile;
   note.value = drafts.vision?.note ?? data.note;
   let busy = false, timer, cooldownUntil = Date.now() + data.cooldown * 1000;
   let changed = Boolean(data.result && data.result.unchanged === false);
   const sync = () => {
     const q = data.quota;
+    const imageBudget = $('.v-image-budget');
+    if (imageBudget) imageBudget.textContent = profile.value === 'deepseek'
+      ? `图像最多 ${number(data.images.length * data.deepseekImageLimit)} token`
+      : `图像粗估 ${number(data.estimate)} token`;
     const seconds = Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000));
     const reason = state.offline ? '离线模式可预览图片，生成报告需要登录并连接读图服务。' :
       !data.profiles[profile.value].ready ? '该模型暂未配置，请联系管理员。' :
       !q ? '暂时无法核对配额，请稍后重试。' :
       data.pending ? '已有任务待处理，请查看下方进度。' :
+      q.calls_remaining > 0 && !q.tokens_remaining && q.tokens_reserved > 0 ? '其他任务正在占用额度，请等待结算后重新打开读图页。' :
       !q.calls_remaining || !q.tokens_remaining ? '今日配额已用完，次日北京时间零点重置。' :
       data.attempts >= data.maxAttempts ? '本会话尝试次数已达上限。' :
       seconds ? `${seconds} 秒后可再次生成。` :
@@ -181,7 +187,7 @@ export async function renderVision(root) {
       showImage(gallery,0);
       gallery.querySelector('select').onchange = e => showImage(gallery, Number(e.target.value));
     }
-    $('.v-files').innerHTML = files.length ? `<details><summary>已就绪 ${files.length} 张 · 估算 ${number(data.estimate)} 图像 token</summary>
+    $('.v-files').innerHTML = files.length ? `<details><summary>已就绪 ${files.length} 张 · <span class="v-image-budget"></span></summary>
       ${table(files.map(f => ({文件名:f.name, '原始 KiB': f.orig_kb, '提交 KiB': f.new_kb, 尺寸:`${f.width} × ${f.height}`})))}</details>` : '';
     $('.v-quota').innerHTML = q ? `<div class="row v-bar"><b>今日用量</b><span>${number(q.calls_used)} / ${number(q.calls_limit)} 次</span></div>
       <progress value="${Number(q.tokens_used) + Number(q.tokens_reserved || 0)}" max="${Number(q.tokens_limit) || 1}"></progress>
@@ -228,7 +234,8 @@ export async function renderVision(root) {
       Object.assign(data, update);
       if ('cooldown' in update) cooldownUntil = Date.now() + update.cooldown * 1000;
       if (path.startsWith('upload')) changed = true;
-      if (data.result?.id !== oldId) changed = false;
+      if (update.result && 'unchanged' in update.result) changed = !update.result.unchanged;
+      else if (data.result?.id !== oldId) changed = false;
     } catch (err) {
       toast(err.message, 'error');
       data.notice = err.message;

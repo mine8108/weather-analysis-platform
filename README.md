@@ -13,7 +13,7 @@
 | **数据导入** | 支持 CSV / Excel 上传、网页手动逐条录入、Open-Meteo API 按经纬度+时间自动拉取；智能列名识别；标准模板下载；API 区含 **ERA5（CDS）变量 catalogue 与脚本包下载**（4 款产品全量变量 / 37 个气压层 / 9 组预设 / 按日历和字段数分批下载） |
 | **数据质控** | 内置于「数据导入」向导第 2 步，导入后默认展示质量报告：物理量范围校验（温度/气压/湿度/风速等）、相邻时次突跳检测、缺失率统计、百分制数据质量评分 |
 | **可视化分析** | 温/压/湿/风多要素综合看板、风向风速玫瑰图、要素关系散点矩阵、统计摘要；**要素分布直方图（默认含降水量，可叠加多要素对比）** |
-| **AI 读图解析** | 上传气象图（天气图 / 卫星云图 / 雷达回波 / 模式形势图），由多模态模型输出**六段式结构化解读**（图面要素 → 分布特征 → 关键数值 → 趋势演变 → 风险结论）；图片四重上限（5 张 / 原始 1.5MB / 提交 1.5MB / 合计 7.5MB）；**用量记账与配额**（服务端每用户每日配额，次数与 token 双维度，刷新页面不可绕过；默认每日 10 次 / 8 万 token，Qwen默认、Terra xhigh与Sol high可选，单次生成上限32768且受本次预留预算约束，管理员可在面板按用户调配额；失败同样计费故按尝试计数，并显示本会话累计真实消耗）；**不依赖已导入数据**；可导出 Word（含原图）与 Markdown。调用失败不做文本降级 |
+| **AI 读图解析** | 上传气象图（天气图 / 卫星云图 / 雷达回波 / 模式形势图），由多模态模型输出**六段式结构化解读**（图面要素 → 分布特征 → 关键数值 → 趋势演变 → 风险结论）；图片四重上限（5 张 / 原始 1.5MB / 提交 1.5MB / 合计 7.5MB）；**用量记账与配额**（服务端每用户每日配额，次数与 token 双维度，刷新页面不可绕过；默认每日 10 次 / 8 万 token，默认 DeepSeek Flash，可选 GPT-6.3 Astra，单次生成上限32768且受本次预留预算约束，管理员可在面板按用户调配额；失败同样计费故按尝试计数，并显示本会话累计真实消耗）；**不依赖已导入数据**；可导出 Word（含原图）与 Markdown。调用失败不做文本降级 |
 | **报文解码** | 粘贴 METAR / SYNOP 标准报文，自动解析为结构化数据 |
 | **报告导出** | 处理后数据与 GFS 预报数据导出 CSV；一键生成 Word 分析报告（专业版为表格化排版、通俗版为叙述式），报告内不含图片 |
 | **城市天气** | 个人天气墙最多 6 城。内置 300 个地点，另可在线搜索或直接查询坐标。41 城配有专属晴夜、阴夜和雨夜图，普通城市只展示天气。候选地点不取天气，临时查预报不会改关注名单。[图景与地点目录](assets/landmarks/README.md) |
@@ -186,7 +186,7 @@ python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（当前共 **718** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
+其余用例用 pytest 运行全部（当前共 **723** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
@@ -269,7 +269,9 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 
 排查 Open-Meteo 限流时，在服务端日志中查找含 `provider=Open-Meteo` 和 `status=429` 的行。每次上游拒绝记录一条，`at` 使用 UTC，`operation` 标明请求用途。`reason` 区分分钟、小时、日配额和并发限制，`reason_source` 标明依据是响应正文分类还是限额窗口推断，无法判断时为 `unknown`。`retry_after_s` 是上游建议等待秒数，`cooldown_s` 是预报服务实际采用的等待秒数。可用时记录窗口秒数、额度、剩余额度和重置时间戳，缺失的数值用 `-` 表示。不记录请求参数、账号、地址或响应原文。一次 429 无法单独证明共享出口上的其他应用用尽了额度。
 
-**读图解析默认使用 Qwen3.8 Flash**，可选 GPT-6.1 Terra xhigh 与 Sol high 专业增强。Qwen使用 `QWEN_VISION_API_KEY`，也可复用本机的 `BASELINE_VISION_API_KEY` 或原Qwen的 `LLM_VISION_*` 配置；两个OpenAI选项使用独立的 `OPENAI_API_KEY`，不会混用密钥。支持进程环境变量、Streamlit Secrets与被Git忽略的 `.env.local`。Qwen流式接收，OpenAI后台任务只创建一次，自动查看进度180秒后可手动取回。切换模型与报告导出不会重新生成。三种模型的生成上限均为32768，并受本次预留预算约束；正文800至2000字。
+**读图解析默认使用 [DeepSeek Flash](https://api-docs.deepseek.com/guides/vision/)**（`deepseek-flash`），也可选择 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)（`gpt-6.3-astra`，推理强度 `high`）。每次只调用所选模型。DeepSeek 通过官方 Chat Completions 接口流式接收 JSON。Astra 通过 Responses 接口提交一次后台任务，自动查询 180 秒后可手动取回。切换模型与导出不会重新生成。两种模型的输出上限均为 32,768 token，同时受本次预留预算约束，正文目标为 800 至 2,000 字。
+
+在服务端环境变量或 Streamlit Secrets 顶层分别设置 `DEEPSEEK_API_KEY` 和 `OPENAI_API_KEY`。两家凭据独立，缺少所选服务商密钥时禁用生成。旧 Qwen 凭据不会用于 DeepSeek。独立工作台不加载 `.env.local`，仅旧版 Streamlit 入口支持用该文件补充本地密钥。
 
 ---
 
@@ -323,7 +325,7 @@ npm test --prefix tests/sql
   SUPABASE_SERVICE_ROLE_KEY = "eyJ..."     # service_role 密钥（仅服务端，严禁泄露）
   ADMIN_PASSWORD = "你的管理员密码"          # 管理员面板解锁密码
   ```
-  可选项见 `.streamlit/secrets.toml.example`。读图保留Qwen默认，Terra xhigh和Sol high为可选项，两家服务商凭据独立。API密钥不进入页面或任务日志。验证记录与上线操作见 `docs/vision-workbench-integration-20261105.md`；云端需单独配置OpenAI密钥，推送并通过CI后重启应用，核对三模型入口。
+  可选项见 `.streamlit/secrets.toml.example`。读图使用 `DEEPSEEK_API_KEY` 和 `OPENAI_API_KEY`，按需配置。若还有旧版 Terra 或 Sol 任务待取回，请保留原 OpenAI 服务地址和密钥，直至任务结算完成。
 
 ### 4. 部署
 - `requirements.txt` 已加入 `supabase`，推送至 GitHub 后 Streamlit Cloud 自动安装。

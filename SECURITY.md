@@ -6,11 +6,11 @@
 发现安全漏洞请联系仓库维护者（GitHub: mine8108）或私信 Issues。请勿公开细节直至修复完成。
 
 ## 密钥管理规范
-- 所有敏感凭证（SUPABASE_URL、SUPABASE_ANON_KEY、SUPABASE_SERVICE_ROLE_KEY、ADMIN_PASSWORD、LLM_API_KEY、LLM_VISION_API_KEY）仅存放于服务端环境变量、Streamlit Cloud Secrets 或本地 `.streamlit/secrets.toml`（已被 `.gitignore` 屏蔽）。
+- 所有敏感凭证（SUPABASE_URL、SUPABASE_ANON_KEY、SUPABASE_SERVICE_ROLE_KEY、ADMIN_PASSWORD、DEEPSEEK_API_KEY、OPENAI_API_KEY）仅存放于服务端环境变量、Streamlit Cloud Secrets 或本地 `.streamlit/secrets.toml`（已被 `.gitignore` 屏蔽）。
 - 禁止在源码中硬编码任何密钥。
 - `.streamlit/secrets.toml.example` 仅为占位模板，不含真实值。
-- `LLM_VISION_*` 用于「AI 读图解析」，经 `requests` 直接发起 OpenAI 兼容调用，不进入前端 JS、不写入任何下载产物。**未配置时读图页给出配置指引且不显示生成按钮；调用失败不降级**——文本模型读不了图，编造的摘要等同幻觉。文本模型 `LLM_*` 自 2.3.1 起已无生产调用者，仅作保留配置。
-- `LLM_VISION_API_KEY` 属**部署方付费**的密钥：任何被邀请用户的每次读图调用都计费在部署方账上。因此配额是安全事项而非仅成本事项，见下节。
+- 读图使用独立的 `DEEPSEEK_API_KEY` 和 `OPENAI_API_KEY`。服务端只向所选模型的服务商发送图片及说明。不得将密钥发送至浏览器、写入任务日志或报告。旧版 Streamlit 入口还支持在受保护的本地 `.env.local` 中存放密钥。
+- 缺少所选模型密钥时禁用生成。调用失败不自动换模型或重发。两家服务商的调用均由部署方付费，读图配额适用于两种模型。
 
 ## Supabase 行级安全（RLS）
 RLS 策略定义于 `sql/schema.sql`，需在 Supabase 控制台 SQL Editor 执行该文件（可重复执行）：

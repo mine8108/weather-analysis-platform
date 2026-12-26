@@ -6,9 +6,8 @@ from datetime import datetime
 import requests
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-flash"
 VISION_TIMEOUT_SECONDS = 90
-# 单次调用不再设固定输出预算：应用侧只按当日剩余 token 决定本次可用的 max_tokens，
-# 每日配额是唯一的 token 约束（见 modules/chart_reader.quota_budget）。
 
 _VISION_SYSTEM_PROMPT = (
     "你是严谨的气象分析助手，只依据用户提供的图像与说明进行判读，"
@@ -21,8 +20,22 @@ _FINISH_HINTS = {
     "length": "输出被截断：可能撞上服务商自身的输出上限，或当日剩余 token 已不足"
               "以容纳完整正文。可精简补充说明、减少图片张数，或次日再试。",
     "content_filter": "内容被服务商安全策略拦截，请更换图片或模型。",
-    "stop": "模型正常结束却没输出正文，最常见的原因是该模型不支持图像输入。",
+    "stop": "模型已结束但未返回可用正文，请核对图片与用量。",
 }
+
+
+class VisionError(ValueError):
+    """A locally authored error safe to show without the provider response."""
+
+
+def rejection_message(status):
+    reason = {
+        400: "请核对图片和模型参数", 401: "请管理员检查服务端认证",
+        402: "请管理员核对服务商余额", 403: "请管理员核对模型访问权限",
+        404: "请管理员核对模型名称与接口地址", 413: "请减少图片数量或缩小图片",
+        422: "请核对图片和模型参数", 429: "请稍后再试或联系管理员检查服务商限额",
+    }.get(status)
+    return f"模型服务拒绝请求（HTTP {status}），{reason}。" if reason else ""
 
 
 def _extract_message_text(message):
@@ -65,12 +78,10 @@ def _empty_content_reason(choice, message, model, data):
             % (detail, _FINISH_HINTS.get(finish, ""), _response_snippet(data)))
 
 
-def _as_int(value):
-    """把服务商返回的计数安全转成 int；缺失、字符串、None 一律按 0。"""
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
+def _token_count(value):
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 18:
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 10**18 else None
 
 
 def _normalize_usage(usage):
@@ -79,22 +90,24 @@ def _normalize_usage(usage):
     不同服务商字段名不一致，reasoning 还藏在 completion_tokens_details 里。
     归一化后调用方不需要知道服务商差异。
     """
-    usage = usage if isinstance(usage, dict) else {}
-    def valid_count(key):
-        value = usage.get(key)
-        return (isinstance(value, int) and not isinstance(value, bool) and value >= 0
-                or isinstance(value, str) and value.isascii() and value.isdecimal())
-    if not (valid_count("total_tokens")
-            or valid_count("prompt_tokens") and valid_count("completion_tokens")):
-        return {}  # 缺失或异常的计数必须保留为未知用量，不能释放预留预算。
-    details = usage.get("completion_tokens_details")
-    details = details if isinstance(details, dict) else {}
-    return {
-        "prompt": _as_int(usage.get("prompt_tokens")),
-        "completion": _as_int(usage.get("completion_tokens")),
-        "reasoning": _as_int(details.get("reasoning_tokens")),
-        "total": _as_int(usage.get("total_tokens")),
-    }
+    if not isinstance(usage, dict):
+        return {}
+    prompt = _token_count(usage.get("prompt_tokens"))
+    completion = _token_count(usage.get("completion_tokens"))
+    total = _token_count(usage.get("total_tokens"))
+    if "prompt_tokens" not in usage and "completion_tokens" not in usage and total is not None:
+        return {"prompt": 0, "completion": 0, "reasoning": 0, "total": total}
+    if prompt is None or completion is None:
+        return {}
+    if "total_tokens" in usage and total != prompt + completion:
+        return {}
+    details = usage.get("completion_tokens_details") or {}
+    if not isinstance(details, dict):
+        return {}
+    reasoning = _token_count(details.get("reasoning_tokens", 0))
+    if reasoning is None or reasoning > completion:
+        return {}
+    return {"prompt": prompt, "completion": completion, "reasoning": reasoning, "total": prompt + completion}
 
 
 def call_vision_llm(prompt, images_b64, api_key, base_url=None, model=None,
@@ -122,8 +135,12 @@ def call_vision_llm(prompt, images_b64, api_key, base_url=None, model=None,
             {"role": "system", "content": _VISION_SYSTEM_PROMPT},
             {"role": "user", "content": content},
         ],
-        "temperature": 0.3,
     }
+    if model == DEEPSEEK_MODEL:
+        # The chart prompt supplies the JSON example. Keep Flash's native thinking mode.
+        payload["response_format"] = {"type": "json_object"}
+    else:
+        payload["temperature"] = 0.3
     if max_tokens is not None:
         payload["max_tokens"] = int(max_tokens)
     if stream:
@@ -143,6 +160,9 @@ def call_vision_llm(prompt, images_b64, api_key, base_url=None, model=None,
                              timeout=VISION_TIMEOUT_SECONDS)
 
     resp = _post()
+    if stream and not 200 <= resp.status_code < 300:
+        resp.close()
+        raise VisionError(rejection_message(resp.status_code) or "模型服务未正常响应，请先核对用量。")
     # 无法确认供应商支持的上限时终止，禁止删除预算约束后重试。
     if (getattr(resp, "status_code", None) == 400
             and "max_tokens" in payload
@@ -167,23 +187,30 @@ def call_vision_llm(prompt, images_b64, api_key, base_url=None, model=None,
                          % _response_snippet(data))
 
     text = _extract_message_text(message)
-    if stream and choice.get("finish_reason") != "stop":
-        raise ValueError("视觉模型输出未正常完成（finish_reason=%s），未自动重新生成。" % choice.get("finish_reason"))
+    if stream and (choice.get("finish_reason") != "stop" or not text):
+        raise VisionError(_FINISH_HINTS.get(choice.get("finish_reason"), "读图结果未正常完成，请先核对用量。"))
     if not text:
         raise ValueError(_empty_content_reason(choice, message, model, data))
     return text
 
 
-def _consume_vision_stream(response, usage_out):
-    """Qwen streaming keeps visible text and final usage; reasoning text is discarded."""
-    parts, usage, finish, done, size = [], None, None, False, 0
+# A stream can carry a JSON envelope per token. Bound that traffic separately
+# from the visible report so the last event containing usage can still arrive.
+_MAX_STREAM_BYTES = 32 * 1024 * 1024
+_MAX_VISIBLE_BYTES = 2 * 1024 * 1024
+
+
+def _consume_vision_stream(response, usage_out, *, receipt=None):
+    """Discard reasoning. An optional local receipt retains model and raw usage only."""
+    parts, usage, finish, done = [], None, None, False
+    stream_size = visible_size = 0
     try:
-        for raw in response.iter_lines(chunk_size=1):
+        for raw in response.iter_lines(chunk_size=512):
+            stream_size += len(raw) + 1
+            if stream_size > _MAX_STREAM_BYTES:
+                raise VisionError("视觉模型流式传输量超过接收上限，请先核对用量。")
             if not raw:
                 continue
-            size += len(raw)
-            if size > 2 * 1024 * 1024:
-                raise ValueError("视觉模型流式响应超过接收上限。")
             line = raw.decode("utf-8") if isinstance(raw, bytes) else raw
             if not line.startswith("data:"):
                 continue
@@ -193,25 +220,33 @@ def _consume_vision_stream(response, usage_out):
                 break
             chunk = json.loads(value)
             if not isinstance(chunk, dict) or chunk.get("error"):
-                raise ValueError("视觉服务流式响应异常，未自动重发。")
+                raise VisionError("视觉服务流式响应异常。")
+            if receipt is not None and chunk.get("model"):
+                receipt["returned_model"] = chunk["model"]
             if isinstance(chunk.get("usage"), dict):
                 usage = chunk["usage"]
+                if receipt is not None:
+                    receipt["usage"] = usage
                 if usage_out is not None:
                     usage_out.update(_normalize_usage(usage))
             for choice in chunk.get("choices") or []:
                 if choice.get("index", 0) != 0:
                     continue
                 content = (choice.get("delta") or {}).get("content")
-                if isinstance(content, str):
-                    parts.append(content)
+                if isinstance(content, str) and content:
+                    visible_size += len(content.encode("utf-8"))
+                    if visible_size <= _MAX_VISIBLE_BYTES:
+                        parts.append(content)
                 if choice.get("finish_reason"):
                     finish = choice["finish_reason"]
     except (requests.RequestException, UnicodeError, json.JSONDecodeError):
-        raise ValueError("读图结果传输中断，已保留已知用量或未知用量预算；未自动重发。") from None
+        raise VisionError("读图结果传输中断，请先核对用量。") from None
     finally:
         response.close()
     if not done:
-        raise ValueError("未收到读图结果的结束回执，已保留预算；未自动重发。")
+        raise VisionError("未收到读图结果的结束回执，请先核对用量。")
+    if visible_size > _MAX_VISIBLE_BYTES:
+        raise VisionError("视觉模型可见正文超过接收上限。")
     return {"usage": usage, "choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish}]}
 
 
