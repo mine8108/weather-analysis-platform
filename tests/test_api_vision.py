@@ -126,6 +126,20 @@ def test_invalid_files_and_missing_reservation_prevent_paid_call(sandbox, monkey
     session.admin.rpc.assert_not_called()
 
 
+def test_disguised_tiff_upload_does_not_replace_selection(sandbox):
+    """Unsupported image data never reaches the selected image set."""
+    session, request = sandbox
+    good = request("vision/upload", files={"images": ("chart.png", png("white"))})
+    assert good.status_code == 200
+    before = session.state["vision_key"]
+    buf = io.BytesIO()
+    Image.new("RGB", (330, 220), "white").save(buf, "TIFF")
+    response = request("vision/upload", files={"images": ("disguised.png", buf.getvalue(), "image/png")})
+    assert response.status_code == 400
+    assert session.state["vision_key"] == before
+    assert len(session.state["vision_images"]) == 1
+
+
 def test_too_small_reservation_releases_known_zero_without_model_request(sandbox, monkeypatch):
     session, request = sandbox
     post = Mock()
