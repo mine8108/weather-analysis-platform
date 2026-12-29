@@ -20,8 +20,9 @@ from modules import aqi  # noqa: E402
 
 
 def test_standard_label_is_honest():
-    """标准版本必须如实标注为 2012，不得声称 2026。"""
-    assert AQI_STANDARD_LABEL == "HJ 633-2012", AQI_STANDARD_LABEL
+    """当前实时报口径与工作台一致。"""
+    from api.forecast_air import STANDARD
+    assert AQI_STANDARD_LABEL == STANDARD == "HJ 633—2026"
 
 
 def test_config_table_passes_validation():
@@ -78,16 +79,18 @@ def test_iaqi_band_edges_pm25():
     """PM2.5 各档浓度上限必须精确落在标准 IAQI 节点上。"""
     assert aqi.iaqi(0, "pm25") == 0.0
     assert aqi.iaqi(35, "pm25") == 50.0
-    assert aqi.iaqi(75, "pm25") == 100.0
+    assert aqi.iaqi(60, "pm25") == 100.0
+    assert aqi.iaqi(75, "pm25") == 114.0
+    assert aqi.iaqi(120, "pm10") == 100.0
     assert aqi.iaqi(115, "pm25") == 150.0
     assert aqi.iaqi(250, "pm25") == 300.0
     assert aqi.iaqi(500, "pm25") == 500.0
 
 
 def test_iaqi_linear_interpolation_pm25():
-    """PM2.5 在 351~500 μg/m³ 档线性插值，对应 IAQI 400~500。"""
-    expected = (500 - 400) / (500 - 351) * (425 - 351) + 400
-    assert abs(aqi.iaqi(425, "pm25") - expected) < 1e-9
+    """相邻区间共用 350 节点，插值分指数向上取整。"""
+    assert aqi.iaqi(425, "pm25") == 450
+    assert aqi.iaqi(426, "pm25") == 451
 
 
 def test_iaqi_out_of_range_clamps_not_zero():
@@ -97,9 +100,9 @@ def test_iaqi_out_of_range_clamps_not_zero():
 
 
 def test_iaqi_gas_cap_is_200():
-    """气态污染物 1h 表只到 IAQI 200。"""
+    """SO₂ 1h 表止于 IAQI 200，其余污染物还可继续上升。"""
     assert aqi.iaqi(800, "so2") == 200.0
-    assert aqi.iaqi(1200, "nox") == 200.0
+    assert aqi.iaqi(1200, "no2") == 200.0
     assert aqi.iaqi(400, "o3") == 200.0
 
 
@@ -112,8 +115,8 @@ def test_iaqi_co_uses_mg():
 def test_iaqi_accepts_aliases():
     """数值预报侧使用的 pm2_5 / no2 别名必须可解析。"""
     assert aqi.iaqi(35, "pm2_5") == aqi.iaqi(35, "pm25")
-    assert aqi.iaqi(100, "no2") == aqi.iaqi(100, "nox")
-    assert aqi.iaqi(100, "NO2") == aqi.iaqi(100, "nox")
+    assert aqi.iaqi(100, "no2") == aqi.iaqi(100, "NO₂") == aqi.iaqi(100, "NO2") == 50
+    assert aqi.iaqi(100, "nox") is None
 
 
 def test_iaqi_invalid_input_returns_none():
@@ -126,8 +129,8 @@ def test_iaqi_invalid_input_returns_none():
 
 
 def test_iaqi_negative_and_string_numeric():
-    """负值按 0 处理；数字字符串可解析。"""
-    assert aqi.iaqi(-5, "pm25") == 0.0
+    """负值没有物理意义，数字字符串可解析。"""
+    assert aqi.iaqi(-5, "pm25") is None
     assert aqi.iaqi("35", "pm25") == 50.0
 
 
@@ -137,7 +140,7 @@ def test_iaqi_negative_and_string_numeric():
 
 def test_comprehensive_takes_max_iaqi():
     """综合 AQI 取各分指数最大值。"""
-    result = aqi.comprehensive_aqi({"pm25": 35, "pm10": 50, "so2": 150})
+    result = aqi.comprehensive_aqi(dict(pm25=35, pm10=50, so2=150, no2=20, co=.5, o3=10))
     assert result["aqi"] == 50, result
 
 
@@ -152,7 +155,7 @@ def test_comprehensive_primary_is_max_pollutant():
 
 def test_comprehensive_primary_all_on_tie():
     """并列最大且 AQI > 50 时全部列为首要污染物。"""
-    result = aqi.comprehensive_aqi({"pm25": 75, "pm10": 150})
+    result = aqi.comprehensive_aqi(dict(pm25=60, pm10=120, so2=0, no2=0, co=0, o3=0))
     assert result["aqi"] == 100
     assert set(result["primary_all"]) == {"PM2.5", "PM10"}
     assert result["primary"] in {"PM2.5", "PM10"}
@@ -160,7 +163,7 @@ def test_comprehensive_primary_all_on_tie():
 
 def test_comprehensive_no_primary_at_good_tie():
     """AQI <= 50 时即使并列也不设首要污染物（国标：AQI > 50 才判首要污染物）。"""
-    result = aqi.comprehensive_aqi({"pm25": 35, "pm10": 50})
+    result = aqi.comprehensive_aqi(dict(pm25=35, pm10=50, so2=0, no2=0, co=0, o3=0))
     assert result["aqi"] == 50
     assert result["primary"] is None
     assert result["primary_all"] == []
@@ -168,8 +171,8 @@ def test_comprehensive_no_primary_at_good_tie():
 
 def test_comprehensive_primary_none_when_good():
     """AQI <= 50 时无首要污染物。"""
-    result = aqi.comprehensive_aqi({"pm25": 10})
-    assert result["aqi"] == 14
+    result = aqi.comprehensive_aqi(dict(pm25=10, pm10=0, so2=0, no2=0, co=0, o3=0))
+    assert result["aqi"] == 15
     assert result["level"] == "优"
     assert result["primary"] is None
     assert result["primary_all"] == []
@@ -178,9 +181,18 @@ def test_comprehensive_primary_none_when_good():
 def test_comprehensive_accepts_aliases():
     """别名与规范名混用结果一致。"""
     a = aqi.comprehensive_aqi({"pm2_5": 75, "no2": 100})
-    b = aqi.comprehensive_aqi({"pm25": 75, "nox": 100})
-    assert a["aqi"] == b["aqi"] == 100
+    b = aqi.comprehensive_aqi({"pm25": 75, "NO₂": 100})
+    assert a["aqi"] == b["aqi"] == 114
     assert a["primary"] == b["primary"] == "PM2.5"
+
+
+def test_incomplete_low_index_is_withheld():
+    """把 NOx 当 NO₂ 或重复别名凑满六项，都不能发布低指数。"""
+    data = dict(pm25=60, pm2_5=60, pm10=120, so2=150, nox=100, co=0, o3=0)
+    result = aqi.comprehensive_aqi(data)
+    assert result["aqi"] is None and result["incomplete"] and len(result["details"]) == 5
+    assert aqi.comprehensive_aqi(dict(data, no2=100))["aqi"] == 100
+    assert aqi.comprehensive_aqi(dict(data, pm25=61))["aqi"] == 101
 
 
 def test_comprehensive_details_shape():

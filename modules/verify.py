@@ -26,27 +26,47 @@ VERIFY_VAR_LABELS = {
 }
 
 
-def align_obs_fc(obs_df, fc_df, freq="1h"):
-    """按整点时间戳对齐观测与预报，返回配对 DataFrame。
+def align_obs_fc(obs_df, fc_df, freq="1h", *, notes=None):
+    """按真实北京时间整点配对，非整点不平移，冲突重复值不任取一条。"""
+    from modules.dataset import local_timestamps
 
-    处理：
-      - 时间戳统一为 datetime
-      - 截断到整点（freq）并去重，避免分钟级错位导致匹配失败
-      - 内连接合并，列名加 _obs / _fc 后缀
+    notes = [] if notes is None else notes
+    common = [v for v in VERIFY_VARS if v in obs_df and v in fc_df]
 
-    返回含 timestamp + 各变量对 (temperature_obs/temperature_fc, ...) 的 DataFrame。
-    """
-    obs = obs_df.copy()
-    fc = fc_df.copy()
-    obs["timestamp"] = pd.to_datetime(obs["timestamp"])
-    fc["timestamp"] = pd.to_datetime(fc["timestamp"])
+    def unique_times(frame, label):
+        data = frame[["timestamp", *common]].copy()
+        data["timestamp"] = local_timestamps(data.timestamp)
+        on_grid = data.timestamp.eq(data.timestamp.dt.floor(freq))
+        if not on_grid.all():
+            notes.append(f"{label}跳过 {int((~on_grid).sum())} 条无效时间或非整点记录。")
+        data = data.loc[on_grid]
+        repeated = data.duplicated()
+        if repeated.any():
+            notes.append(f"{label}合并 {int(repeated.sum())} 条配对要素相同的重复记录。")
+            data = data.loc[~repeated]
+        conflict = data.timestamp.duplicated(keep=False)
+        if conflict.any():
+            count = data.loc[conflict, "timestamp"].nunique()
+            notes.append(f"{label}跳过 {count} 个有冲突的重复整点，共 {int(conflict.sum())} 条记录。")
+        return data.loc[~conflict]
 
-    obs = obs.assign(_ts=obs["timestamp"].dt.floor(freq)).drop_duplicates("_ts")
-    fc = fc.assign(_ts=fc["timestamp"].dt.floor(freq)).drop_duplicates("_ts")
-
-    merged = pd.merge(obs, fc, on="_ts", suffixes=("_obs", "_fc"), how="inner")
-    merged = merged.rename(columns={"_ts": "timestamp"})
-    return merged
+    obs = unique_times(obs_df, "观测")
+    fc = unique_times(fc_df, "预报")
+    merged = pd.merge(obs, fc, on="timestamp", suffixes=("_obs", "_fc"), how="inner", validate="1:1")
+    if len(merged) != len(obs) or len(merged) != len(fc):
+        notes.append(f"另有观测 {len(obs) - len(merged)} 个、预报 {len(fc) - len(merged)} 个整点在另一侧无对应时次。")
+    usable = pd.Series(False, index=merged.index)
+    for field in common:
+        pair = [f"{field}_obs", f"{field}_fc"]
+        for name in pair:
+            merged[name] = pd.to_numeric(merged[name], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        present = merged[pair].notna().all(axis=1)
+        usable |= present
+        # Do not draw unpaired outliers on the comparison line.
+        merged.loc[~present, pair] = np.nan
+    if not usable.all():
+        notes.append(f"跳过 {int((~usable).sum())} 个双方没有共同有效要素的整点。")
+    return merged.loc[usable].sort_values("timestamp").reset_index(drop=True)
 
 
 def compute_metrics(merged, var_names=None):

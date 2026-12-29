@@ -36,13 +36,21 @@ FIELD_ALIASES = {
     "2m_temperature": "temperature",
     "气压": "pressure",
     "本站气压": "pressure",
-    "海平面气压": "pressure",
+    "海平面气压": "sea_level_pressure",
+    "海平面气压(hPa)": "sea_level_pressure",
+    "海平面气压（hPa）": "sea_level_pressure",
     "pressure": "pressure",
     "pres": "pressure",
     "sp": "pressure",
     "surface_pressure": "pressure",
-    "msl": "pressure",
-    "mean_sea_level_pressure": "pressure",
+    "msl": "sea_level_pressure",
+    "mslp": "sea_level_pressure",
+    "pressure_msl": "sea_level_pressure",
+    "mean_sea_level_pressure": "sea_level_pressure",
+    "sea_level_pressure": "sea_level_pressure",
+    "pressure_level_hpa": "pressure_level_hpa",
+    "气压层(hPa)": "pressure_level_hpa",
+    "气压层（hPa）": "pressure_level_hpa",
     "湿度": "humidity",
     "相对湿度": "humidity",
     "rh": "humidity",
@@ -161,11 +169,16 @@ FIELD_ALIASES = {
     "二氧化硫": "so2",
     "so2": "so2",
     "SO2": "so2",
+    "SO₂": "so2",
     "硫氧化物": "so2",
     "氮氧化物": "nox",
     "nox": "nox",
     "NOx": "nox",
     "NOX": "nox",
+    "二氧化氮": "no2",
+    "NO₂": "no2",
+    "NO2": "no2",
+    "no2": "no2",
     "总悬浮颗粒物": "tsp",
     "tsp": "tsp",
     "TSP": "tsp",
@@ -182,16 +195,17 @@ FIELD_ALIASES = {
 }
 
 STANDARD_FIELDS = [
-    "timestamp", "temperature", "pressure", "humidity",
+    "timestamp", "temperature", "pressure", "sea_level_pressure", "pressure_level_hpa", "humidity",
     "wind_speed", "wind_direction", "cloud_cover", "visibility",
     "weather_code", "precipitation", "station_id", "longitude", "latitude",
-    "so2", "nox", "tsp", "pm25", "pm10",
+    "so2", "nox", "no2", "tsp", "pm25", "pm10",
 ]
 
 # 各字段的有效范围
 FIELD_RANGES = {
     "temperature": (-50, 55),
     "pressure": (500, 1100),
+    "sea_level_pressure": (850, 1100),
     "humidity": (0, 100),
     "wind_speed": (0, 75),
     "wind_direction": (0, 360),
@@ -201,6 +215,7 @@ FIELD_RANGES = {
     # 大气污染物
     "so2": (0, 500),       # SO₂ μg/m³
     "nox": (0, 500),       # NOx μg/m³
+    "no2": (0, 500),       # NO₂ μg/m³
     "tsp": (0, 1000),      # TSP μg/m³
     "pm25": (0, 500),      # PM2.5 μg/m³
     "pm10": (0, 1000),     # PM10 μg/m³
@@ -355,14 +370,15 @@ WIND_DIRECTIONS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
                    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
 
 # ============================================================
-# 共享工具：���段标签、预警等级、暗色模式
+# 共享工具：字段标签、预警等级、暗色模式
 # ============================================================
 FIELD_LABELS = {
     "timestamp": "时间", "temperature": "气温 (℃)", "pressure": "气压 (hPa)",
+    "sea_level_pressure": "海平面气压 (hPa)", "pressure_level_hpa": "气压层 (hPa)",
     "humidity": "湿度 (%)", "wind_speed": "风速 (m/s)",
     "wind_direction": "风向", "precipitation": "降水 (mm)",
     "visibility": "能见度 (km)", "cloud_cover": "云量",
-    "so2": "SO₂ (μg/m³)", "nox": "NOx (μg/m³)",
+    "so2": "SO₂ (μg/m³)", "nox": "NOx (μg/m³)", "no2": "NO₂ (μg/m³)",
     "pm25": "PM2.5 (μg/m³)", "pm10": "PM10 (μg/m³)", "tsp": "TSP (μg/m³)",
     "apparent_temperature": "体感温度 (℃)",
 }
@@ -516,40 +532,29 @@ LIFE_INDEX_META = {
 # ============================================================
 # 七、大气环境质量标准 (GB 3095 达标限值 + HJ 633 AQI 分指数)
 # ============================================================
-# AQI 计算实际使用的标准版本，单一真相源。
-# 页面、手册、图表标题一律渲染本常量，禁止硬编码版本号。
-#
-# 现状说明：HJ 633-2026 表 1 的具体断点数值在标准文本公开发布前无法核验，
-# 因此本平台采用可核验的 HJ 633-2012 分指数表并如实标注，不声称使用 2026 版。
-# 待 2026 版表 1 可核验时，只需替换下方 AQI_BREAKPOINTS 的数值与本常量。
-AQI_STANDARD_LABEL = "HJ 633-2012"
+# HJ 633—2026 第 4 章和 5.3.1。实时报以逐时浓度计算，颗粒物取 24 h 对应的分指数断点。
+# https://www.mee.gov.cn/ywgz/fgbz/bz/bzwb/jcffbz/202602/W020260225366493492011.pdf
+AQI_STANDARD_LABEL = "HJ 633—2026"
 
-# 各污染物浓度→AQI 分指数断点 (μg/m³，CO 为 mg/m³)
-# 格式: (浓度下限, 浓度上限, IAQI下限, IAQI上限)
-# 口径：气态污染物（SO₂/NO₂/CO/O₃）用 1 小时均值表；颗粒物（PM2.5/PM10）用 24 小时均值表。
-# 坐标轴约定：浓度轴按整数递进（相邻档 lo == 上一档 hi + 1）；IAQI 轴连续，
-# 相邻档共用同一个节点（上一档 IAQI 上限 == 本档 IAQI 下限），节点取
-# {0, 50, 100, 150, 200, 300, 400, 500}。SO₂ 的 1h 表只定义到 IAQI 200。
-# 结构不变量由 modules/aqi.validate_breakpoints 校验。
+# (浓度下限, 浓度上限, IAQI 下限, IAQI 上限)。相邻线段共用端点。
+# CO 以 mg/m³ 输入，其他污染物以 μg/m³ 输入。SO₂ 1 h 表到 200。
 AQI_BREAKPOINTS = {
-    # 24 小时均值表
-    "pm25": [(0, 35, 0, 50), (36, 75, 50, 100), (76, 115, 100, 150),
-             (116, 150, 150, 200), (151, 250, 200, 300), (251, 350, 300, 400),
-             (351, 500, 400, 500)],
-    "pm10": [(0, 50, 0, 50), (51, 150, 50, 100), (151, 250, 100, 150),
-             (251, 350, 150, 200), (351, 420, 200, 300), (421, 500, 300, 400),
-             (501, 600, 400, 500)],
-    # 1 小时均值表（气态）
-    "so2": [(0, 150, 0, 50), (151, 500, 50, 100), (501, 650, 100, 150),
-            (651, 800, 150, 200)],
-    "nox": [(0, 100, 0, 50), (101, 200, 50, 100), (201, 700, 100, 150),
-            (701, 1200, 150, 200), (1201, 2340, 200, 300),
-            (2341, 3090, 300, 400), (3091, 3840, 400, 500)],
-    "co": [(0, 5, 0, 50), (6, 10, 50, 100), (11, 35, 100, 150), (36, 60, 150, 200),
-           (61, 90, 200, 300), (91, 120, 300, 400), (121, 150, 400, 500)],
-    "o3": [(0, 160, 0, 50), (161, 200, 50, 100), (201, 300, 100, 150),
-           (301, 400, 150, 200), (401, 800, 200, 300),
-           (801, 1000, 300, 400), (1001, 1200, 400, 500)],
+    "pm25": [(0, 35, 0, 50), (35, 60, 50, 100), (60, 115, 100, 150),
+             (115, 150, 150, 200), (150, 250, 200, 300), (250, 350, 300, 400),
+             (350, 500, 400, 500)],
+    "pm10": [(0, 50, 0, 50), (50, 120, 50, 100), (120, 250, 100, 150),
+             (250, 350, 150, 200), (350, 420, 200, 300), (420, 500, 300, 400),
+             (500, 600, 400, 500)],
+    "so2": [(0, 150, 0, 50), (150, 500, 50, 100), (500, 650, 100, 150),
+            (650, 800, 150, 200)],
+    "no2": [(0, 100, 0, 50), (100, 200, 50, 100), (200, 700, 100, 150),
+            (700, 1200, 150, 200), (1200, 2340, 200, 300),
+            (2340, 3090, 300, 400), (3090, 3840, 400, 500)],
+    "co": [(0, 5, 0, 50), (5, 10, 50, 100), (10, 35, 100, 150), (35, 60, 150, 200),
+           (60, 90, 200, 300), (90, 120, 300, 400), (120, 150, 400, 500)],
+    "o3": [(0, 160, 0, 50), (160, 200, 50, 100), (200, 300, 100, 150),
+           (300, 400, 150, 200), (400, 800, 200, 300),
+           (800, 1000, 300, 400), (1000, 1200, 400, 500)],
 }
 
 AQI_LEVELS = {
@@ -571,19 +576,14 @@ AQI_ADVICE = {
     "严重污染": "健康人群运动耐受力降低，有明显强烈症状，提前出现某些疾病。儿童、老年人和病人应停留在室内，避免体力消耗，一般人群避免户外活动。",
 }
 
-# 浓度达标限值所用的标准名。与 AQI 分指数（AQI_STANDARD_LABEL）是两张不同的表：
-# 本表判断「浓度是否达标」，AQI 表把浓度换算成分指数。年份无从核实，故不标注年份；
-# 页面与报告统一渲染本常量，不再硬编码标准名。
-LIMIT_STANDARD_LABEL = "GB 3095 二级标准限值"
-
-# 大气污染物标准浓度限值（口径见 LIMIT_STANDARD_LABEL，μg/m³）
-AIR_POLLUTANT_LIMITS = {
-    "so2":  {"annual": 40, "daily": 100, "hourly": 400},
-    "nox":  {"annual": 30, "daily": 60,  "hourly": 150},
-    "pm10": {"annual": 50, "daily": 100},
-    "pm25": {"annual": 25, "daily": 50},
-    "tsp":  {"annual": 200,"daily": 300},
-}
+# GB 3095—2026 表 1、表 2 与表 4。二级日均浓度对照，μg/m³。
+# https://www.mee.gov.cn/xxgk2018/xxgk/xxgk01/202602/W020260224700452407278.pdf
+LIMIT_STANDARD_LABEL = "GB 3095—2026 二级日均限值"
+AIR_DAILY_LIMITS = (
+    ("2026-03-01", {"pm25": 60, "pm10": 120, "so2": 150, "no2": 80, "nox": 100}),
+    ("2031-01-01", {"pm25": 50, "pm10": 100, "so2": 50, "no2": 50, "nox": 100}),
+)
+AIR_DAILY_MIN_HOURS = 20
 
 # 预警级别样式（与 design_tokens 的 warn-4/3/2/1 同源）
 WARN_STYLES = {

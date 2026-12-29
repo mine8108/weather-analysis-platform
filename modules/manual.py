@@ -41,11 +41,11 @@ body{margin:0;background:var(--bg);color:var(--ink);line-height:1.8;
 .toc{background:var(--card);border-radius:10px;padding:20px 24px;margin:24px 0;
   box-shadow:0 2px 8px rgba(0,0,0,.06);}
 .toc h2{margin:0 0 12px;font-size:18px;color:var(--accent-dark);}
-.toc ol{margin:0;padding-left:22px;}
+.toc ol{margin:0;padding-left:0;list-style:none;}
 .toc li{margin:4px 0;}
 .toc a{color:var(--accent);text-decoration:none;}
 .toc a:hover{text-decoration:underline;}
-.chapter{background:var(--card);border-radius:10px;padding:24px 28px;margin:20px 0;
+.chapter{background:var(--card);border-radius:10px;padding:24px 28px;margin:20px 0;overflow-wrap:anywhere;
   box-shadow:0 2px 8px rgba(0,0,0,.06);}
 .chapter h2{margin:0 0 14px;padding-bottom:8px;font-size:22px;color:var(--accent-dark);
   border-bottom:2px solid var(--accent);}
@@ -63,6 +63,13 @@ blockquote{margin:14px 0;padding:10px 16px;background:#eef4fb;
   border-left:4px solid var(--accent);}
 ul,ol{padding-left:24px;}
 .footer{text-align:center;color:var(--muted);font-size:13px;padding:24px 0;}
+@media(max-width:600px){
+  .container{padding-inline:10px;}
+  .toc,.chapter{padding:16px;}
+  th,td{padding:6px;}
+  .hero{padding:24px 12px;}
+  .hero h1{font-size:24px;}
+}
 """
 
 
@@ -135,7 +142,7 @@ def build_manual_html(md_text):
     if pre:
         head_bits.append('<div class="chapter">%s</div>' % md.render(pre))
     if toc_items:
-        head_bits.append('<nav class="toc"><h2>目录</h2><ol>%s</ol></nav>'
+        head_bits.append('<nav class="toc" id="manual-toc"><h2>目录</h2><ol>%s</ol></nav>'
                          % "".join(toc_items))
     body = "".join(head_bits) + "".join(parts)
     if not chapters:
@@ -145,18 +152,17 @@ def build_manual_html(md_text):
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n<head>\n<meta charset="UTF-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
-        "<title>气象数据交互分析平台 · 用户使用手册</title>\n"
+        "<title>气象分析工作台 · 用户手册</title>\n"
         # 安全修复（SEC-37）：导出件加 CSP，阻断脚本与外部资源（样式仍内联）
         "<meta http-equiv=\"Content-Security-Policy\" "
         "content=\"default-src 'none'; style-src 'unsafe-inline'; "
         "img-src https: data:; font-src data:\">\n"
         "<style>%s</style>\n</head>\n<body>\n"
-        '<div class="hero"><h1>气象数据交互分析平台</h1>'
-        "<p>用户使用手册</p>"
+        '<div class="hero"><h1>气象分析工作台</h1>'
+        "<p>用户手册</p>"
         '<span class="version">版本 %s　·　导出于 %s</span></div>\n'
         '<div class="container">%s'
-        '<div class="footer">本手册由平台从 docs/用户使用手册.md 现场生成，'
-        "与页面内手册同源。</div></div>\n</body>\n</html>\n"
+        '<div class="footer"><a href="#manual-toc">返回目录</a></div></div>\n</body>\n</html>\n'
         % (_CSS, _html.escape(str(APP_VERSION)),
            datetime.now().strftime("%Y-%m-%d %H:%M"), body)
     )

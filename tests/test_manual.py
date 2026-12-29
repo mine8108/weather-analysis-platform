@@ -179,11 +179,11 @@ def test_app_manual_entry_is_in_sidebar_block():
 # 三、手册内容契约（针对真实 docs/用户使用手册.md）
 # ============================================================
 
-EXPECTED_TITLES = ["这份手册怎么用", "平台能力与边界", "安装与启动", "界面总览",
+EXPECTED_TITLES = ["这份手册怎么用", "判断当前模式和可用功能", "登录、注册与本地启动", "导航与天气墙",
                    "数据导入与质量控制", "可视化分析怎么读", "数值预报",
                    "AI 读图解析", "报告导出", "报文解码",
-                   "ERA5 再分析数据获取", "侧边栏与自定义阈值",
-                   "常见问题（FAQ）", "标准引用与术语表"]
+                   "ERA5 再分析数据获取", "数据保存、阈值与工作台设置",
+                   "常见问题与排查顺序", "标准、单位与术语速查"]
 
 
 def _manual_text():
@@ -219,22 +219,28 @@ def test_manual_contains_no_placeholders():
 
 def test_manual_has_no_stale_tab_references():
     text = _manual_text()
-    for bad in ("再分析数据处理", "气候态"):
+    for bad in ("再分析数据处理", "气候态", "全站城市天气带", "旧站", "旧版", "侧边栏",
+                "评审 / 老师", "三类读者", "三条阅读路径", "Tab", "st.sidebar"):
         assert bad not in text, bad
 
 
 def test_manual_states_actual_aqi_standard():
-    """AQI 口径必须如实标注为实际所用版本，不得声称 2026。"""
+    """手册区分逐时 AQI、分期日均限值及 NOx 与 NO₂。"""
+    from config import AQI_STANDARD_LABEL, LIMIT_STANDARD_LABEL
     text = _manual_text()
-    assert "HJ 633-2012" in text
-    assert "HJ 633-2026" not in text
+    for term in (AQI_STANDARD_LABEL, LIMIT_STANDARD_LABEL.split(" 二级")[0], "20 个", "NO₂", "NOx", "2031"):
+        assert term in text
 
 
 def test_manual_mentions_current_navigation():
-    text = _manual_text()
-    for need in ("数据导入", "可视化分析", "数值预报", "AI 读图解析",
-                 "报告导出", "报文解码"):
-        assert need in text, need
+    from modules.manual import parse_chapters
+    chapters = parse_chapters(_manual_text())
+    for chapter in chapters:
+        body = chapter["body_md"]
+        assert "### 首次使用者" in body and "### 排障者" in body, chapter["title"]
+    for need in ("天气墙", "数据导入", "可视化分析", "数值预报", "AI 读图解析",
+                 "报告导出", "报文解码", "左上角", "右上角"):
+        assert need in chapters[3]["body_md"], need
 
 
 def test_manual_documents_upload_limits_and_terminal_path():
@@ -249,9 +255,15 @@ def test_manual_documents_upload_limits_and_terminal_path():
 
 
 def test_manual_html_export_is_self_contained():
+    import re
     from modules.manual import build_manual_html
     text = build_manual_html(_manual_text()).decode("utf-8")
-    assert text.count('id="ch-') >= 14
+    assert text.count('id="ch-') == 14
+    ids = re.findall(r' id="([^"]+)"', text)
+    assert len(ids) == len(set(ids))
+    assert set(re.findall(r'href="#([^"]+)"', text)) <= set(ids)
+    assert 'href="#ch-13"' in text.split('<section class="chapter">')[1]
+    assert "气象分析工作台" in text
     assert "<table>" in text
     for title in EXPECTED_TITLES:
         assert title in text, title
@@ -264,10 +276,22 @@ def test_manual_does_not_describe_removed_main_area_expander():
 
 def test_manual_documents_global_weather_and_evidence_workflow():
     """操作手册须描述当前全站导航与原图核对流程。"""
+    from modules.manual import parse_chapters
     text = _manual_text()
-    assert "全站城市天气带" in text
-    assert "核心结论" in text and "生成时冻结" in text
-    assert "3、7 或 16 天" in text
+    chapters = {c["index"]: c["body_md"] for c in parse_chapters(text)}
+    for index, labels in {
+        1: ("下载模板", "导入并检查", "ST01", "下载 Word 报告"),
+        4: ("管理城市", "我的关注", "查看预报", "3、7 或 16 天"),
+        5: ("文件上传", "手动录入", "在线数据", "ERA5", "确认追加"),
+        7: ("获取预报", "本地逐时预报", "运行预报验证"),
+        8: ("核心结论", "生成时冻结", "原图核对", "结束本地追踪"),
+        9: ("处理后观测 CSV", "逐时预报 CSV"),
+        10: ("填入示例", "解码报文", "核对原文与 JSON"),
+        11: ("核对请求参数", "下载 ERA5 脚本包"),
+        12: ("预警阈值设置", "打开上一版", "重置当前模块"),
+    }.items():
+        for label in labels:
+            assert label in chapters[index], (index, label)
     assert "默认预置全国 34" not in text
 
 

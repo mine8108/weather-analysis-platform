@@ -30,9 +30,11 @@ def per_station(fn):
         warnings = []
         for station, frame in station_frames(df):
             for warning in fn(frame):
-                if station is not None:
-                    warning = dict(warning, detail=f"站点 {station}：{warning['detail']}")
-                warnings.append(warning)
+                # An observation window ends at the final record of its own station.
+                # Include this anchor in every rendering, even for a single unnamed site.
+                site = f"站点 {station}" if station is not None else "未指定站号"
+                end = frame["timestamp"].iloc[-1].isoformat(sep=" ", timespec="seconds")
+                warnings.append(dict(warning, detail=f"{site}，观测截至 {end}，{warning['detail']}"))
         return warnings
     return detect
 

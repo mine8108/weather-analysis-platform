@@ -142,7 +142,7 @@ export async function renderVision(root) {
     <div class="v-result stack"></div>
     <details class="panel"><summary>读图范围与使用说明</summary>
       <p>可上传天气图、卫星云图、雷达回波和模式形势图。请保留图例、时次、层次和单位，便于逐项核查。</p>
-      <p>默认使用 DeepSeek Flash，也可选择 GPT-6.3 Astra。每次只将图片发送给所选服务商。Astra 在后台解读，刷新进度只会取回原任务。</p>
+      <p>默认使用 DeepSeek Flash，也可选择 GPT-6.3 Astra。每次只将图片发送给所选服务商。Astra 在后台解读，刷新进度只会取回原任务。连续 3 次读取失败或提交满 180 秒后可手动查看进度，也可确认结束本地追踪。</p>
       <p>图片长边至少 200 像素，最多 1,600 万像素。超过 1,600 像素的长边会等比例缩小。计费以服务商提供的实际用量为准，未知用量会保留整笔预算。</p>
     </details>
   </div>`;
@@ -162,6 +162,9 @@ export async function renderVision(root) {
       ? `图像最多 ${number(data.images.length * data.deepseekImageLimit)} token`
       : `图像粗估 ${number(data.estimate)} token`;
     const seconds = Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000));
+    const text = note.value.trim();
+    const minimum = data.minimumBudget[profile.value] +
+      (text ? data.notePrefixBytes + new TextEncoder().encode(text).length : 0);
     const reason = state.offline ? '离线模式可预览图片，生成报告需要登录并连接读图服务。' :
       !data.profiles[profile.value].ready ? '该模型暂未配置，请联系管理员。' :
       !q ? '暂时无法核对配额，请稍后重试。' :
@@ -170,7 +173,9 @@ export async function renderVision(root) {
       !q.calls_remaining || !q.tokens_remaining ? '今日配额已用完，次日北京时间零点重置。' :
       data.attempts >= data.maxAttempts ? '本会话尝试次数已达上限。' :
       seconds ? `${seconds} 秒后可再次生成。` :
-      !data.images.length ? '请先添加气象图。' : '';
+      !data.images.length ? '请先添加气象图。' :
+      q.tokens_remaining < minimum ?
+        `本次至少需要 ${number(minimum)} token，当前可用 ${number(q.tokens_remaining)}。未请求模型，不扣次数。可精简输入后再核对，或等北京时间零点重置。` : '';
     $('.v-hint').textContent = reason;
     generate.disabled = busy || Boolean(reason);
     clear.disabled = input.disabled = busy || Boolean(data.pending);
@@ -192,7 +197,7 @@ export async function renderVision(root) {
     $('.v-quota').innerHTML = q ? `<div class="row v-bar"><b>今日用量</b><span>${number(q.calls_used)} / ${number(q.calls_limit)} 次</span></div>
       <progress value="${Number(q.tokens_used) + Number(q.tokens_reserved || 0)}" max="${Number(q.tokens_limit) || 1}"></progress>
       <span>${number(q.tokens_used)} / ${number(q.tokens_limit)} token · 预留 ${number(q.tokens_reserved)}</span>
-      <p class="muted">本会话 ${data.attempts} / ${data.maxAttempts} 次 · 累计 ${number(data.usage?.total)} token</p>` : '';
+      <p class="muted">本会话 ${data.attempts} / ${data.maxAttempts} 次 · 已核实用量 ${number(data.usage?.total)} token</p>` : '';
     renderReport(result, data);
     progress.replaceChildren();
     const pending = data.pending;
@@ -200,10 +205,20 @@ export async function renderVision(root) {
       const unknown = pending.status === 'unknown', settling = pending.status === 'settling';
       const info = unknown ? '尚未收到可靠的任务编号，原预算已保留。请先核对任务及用量。' :
         settling ? '原任务用量待结算，预算仍保留。重试结算不会重新调用模型。' :
+        pending.canStop ? '已暂停自动查询。可继续手动取回原任务，或确认结束追踪。未知用量按整笔预留预算计入原调用日。' :
         pending.retry ? '读取进度暂未成功，仍在追踪同一次任务。' :
         pending.automatic ? '模型正在后台解读，完成后将自动显示。' : '任务可在后台继续，点击查看最新进度。';
-      progress.innerHTML = `<div class="panel row v-bar"><span>${info}</span><button>${unknown ? '结束追踪并保留预算' : settling ? '重试结算' : '查看最新进度'}</button></div>`;
-      progress.querySelector('button').addEventListener('click', () => poll(unknown ? pending.id : null));
+      const activeModel = data.profiles[pending.profile]?.label;
+      progress.innerHTML = `<div class="panel row v-bar"><span>${activeModel ? `<b>${esc(activeModel)}</b> · ` : ''}${info}</span><div class="row">
+        ${!unknown || !pending.canStop ? `<button data-check>${settling ? '重试结算' : '查看最新进度'}</button>` : ''}
+        ${pending.canStop ? '<button class="danger" data-end-tracking>结束本地追踪</button>' : ''}
+      </div></div>`;
+      progress.querySelector('[data-check]')?.addEventListener('click', () => poll(null));
+      progress.querySelector('[data-end-tracking]')?.addEventListener('click', () => {
+        if (window.confirm('结束追踪后，工作台将无法再取回该任务。服务商可能仍在运行和计费。未知用量会按整笔预留预算计入原调用日，今日余额可能用尽。确认结束本地追踪？')) {
+          poll(pending.id);
+        }
+      });
     } else if (data.notice) progress.textContent = data.notice;
     sync();
     schedule();
@@ -245,7 +260,7 @@ export async function renderVision(root) {
       if (root.isConnected) render();
     }
   }
-  const poll = ack => action('poll', {ack}, '正在核对原任务…');
+  const poll = ack => action('poll', ack ? {ack, confirmStop:true} : {}, '正在核对原任务…');
   const upload = files => {
     if (!files.length || input.disabled) return;
     if (files.length > 5) {
@@ -309,7 +324,7 @@ export async function renderCodec(root) {
         <label>粘贴气象报文<textarea maxlength="4096" spellcheck="false" rows="6"></textarea></label>
         <div class="row v-bar"><button class="v-example">填入示例</button><button class="primary v-decode">解码报文</button></div>
         <p class="muted">报文时间以 UTC 表示，年月取距离当前时刻最近的合法月份。处理历史报文时，请先核对年月。</p>
-        <details><summary>支持范围</summary><p>支持 SYNOP 基本段和 METAR、SPECI 常用组。阵风、分层云况、趋势和地区扩展组可能无法完整识别。</p></details>
+        <details><summary>支持范围</summary><p>支持 SYNOP 基本段和 METAR、SPECI 常用实况组。趋势、备注和扩展段仅保留原文，不追加为实况。阵风和分层云况需自行核对。</p></details>
       </section>
       <section class="v-output stack" aria-live="polite"></section>
     </div>
@@ -327,7 +342,7 @@ export async function renderCodec(root) {
     if (result && $('.v-add')) {
       const stale = result.type !== type || result.raw !== input.value;
       $('.v-stale').hidden = !stale;
-      $('.v-add').disabled = stale || !result.canAdd || result.added;
+      $('.v-add').disabled = stale || !result.canAdd || result.added || result.duplicate;
     }
   }
   function draw() {
@@ -348,11 +363,12 @@ export async function renderCodec(root) {
       <div class="v-metrics">${['temperature','pressure','wind_speed','visibility'].map(k =>
         `<div><span>${fields[k][0]} · ${fields[k][1]}</span><strong>${esc(display(result,k))}</strong></div>`).join('')}</div>
       ${rows.length ? table(rows) : ''}
+      ${result.extension ? `<p class="muted">${result.type === 'METAR'?'趋势或备注':'扩展段'}（不计入实况）　${esc(result.extension)}</p>` : ''}
       ${result.unparsed.length ? `<p class="muted">未解析词组　${result.unparsed.map(x => `${x.index} · ${esc(x.token)}`).join('，')}</p>` : ''}
       ${!result.canAdd ? '<p class="error">未完整识别站点、时间与观测要素，请核对原文。</p>' : ''}
       <p class="muted">追加时将 UTC 时间转换为北京时间。METAR 的 9999 表示能见度至少 10 km，原始数据沿用解析器兼容值。</p>
-      <div class="row"><button class="primary v-add">${result.added ? '已加入当前数据' : state.dataset ? '追加至当前数据' : '创建当前数据'}</button>
-        ${result.added ? '<button class="v-view">查看数据</button>' : ''}</div>
+      <div class="row"><button class="primary v-add">${result.added ? '已加入当前数据' : result.duplicate ? '当前数据已有同站同时记录' : state.dataset ? '追加至当前数据' : '创建当前数据'}</button>
+        ${result.added || result.duplicate ? '<button class="v-view">查看数据</button>' : ''}</div>
     </article>
     <details class="panel"><summary>核对原文与 JSON</summary>
       <pre>${esc(result.raw)}</pre><pre>${esc(JSON.stringify(result.values, null, 2))}</pre>
@@ -368,7 +384,7 @@ export async function renderCodec(root) {
     $('.v-add').addEventListener('click', async e => {
       e.target.disabled = true;
       try {
-        const response = await api('/api/codec/append', {id:result.id});
+        const response = await api('/api/codec/append', {id:result.id,expectedRevision:state.revision});
         result.added = true;
         await refresh();
         toast(`已添加记录，当前共有 ${number(response.rows)} 行。`, 'success');

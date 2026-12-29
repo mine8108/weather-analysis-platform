@@ -5,11 +5,12 @@
 """
 
 from io import BytesIO
-from datetime import datetime
 import traceback
 
 
 from config import get_debug_mode
+from modules.dataset import time_note
+from modules.observation_validity import analysis_frame, level_note, pressure_level_mask
 
 from modules.report.base import (  # noqa: F401
     Cm, export_data_csv, _add_page_break, _add_table, _build_cover_meta,
@@ -23,7 +24,8 @@ from modules.report.professional import _build_professional_report  # noqa: F401
 
 def export_report_word(df, warnings_list, score, source="",
                        forecast_df=None, forecast_analysis=None,
-                       plain_language=False, life_indices=None, analysis_notes=None):
+                       plain_language=False, life_indices=None, analysis_notes=None,
+                       observations_prepared=False):
     """生成 Word 分析报告主入口。
 
     自动根据数据可用性选择章节，字段名自适应。
@@ -35,6 +37,23 @@ def export_report_word(df, warnings_list, score, source="",
         import streamlit as st
         st.error("python-docx 未安装，无法导出 Word 报告")
         return None
+
+    if not observations_prepared and df is not None and not df.empty:
+        df = analysis_frame(df)
+        if time_note(df):
+            warnings_list = []
+            if not any(time_note(df) in str(note) for note in analysis_notes or []):
+                analysis_notes = [*(analysis_notes or []), time_note(df) + "，未用于时段事件检测。"]
+        upper = pressure_level_mask(df)
+        if upper.any():
+            analysis_notes = list(analysis_notes or [])
+            note = level_note(upper)
+            if note not in analysis_notes:
+                analysis_notes.append(note)
+            if upper.all():
+                warnings_list = []
+    if (forecast_df is None or forecast_df.empty) and not forecast_analysis:
+        life_indices = None
 
     doc = Document()
     for section in doc.sections:
@@ -55,7 +74,7 @@ def export_report_word(df, warnings_list, score, source="",
         doc.add_heading("观测分析范围与数据限制", level=1)
         for note in analysis_notes:
             doc.add_paragraph(str(note))
-        doc.add_paragraph("未检出事件不等于所有风险均已排除；缺字段或时间覆盖不足的项目无法判定。")
+        doc.add_paragraph("缺少字段或时间覆盖不足的项目无法判定。未检出事件时，仍需结合资料范围解读。")
     buf = BytesIO()
     doc.save(buf)
     buf.seek(0)
@@ -66,7 +85,8 @@ def render_export_tab(df, warnings_list, score, source=""):
     import streamlit as st
     from modules.ui.downloads import download_button
     from modules.analysis_service import ensure_analysis, analysis_key
-    from modules.nwp.calc import _analyze_forecast
+    from modules.nwp.calc import _analyze_forecast, analyze_context
+    from modules.nwp.time_window import forecast_export_frame
     from modules.report.preview import preview_html
     from modules.ui.shell import page_heading
     from utils import df_fingerprint
@@ -101,9 +121,18 @@ def render_export_tab(df, warnings_list, score, source=""):
         if assessment["notes"]:
             st.info("报告包含观测分析范围与数据限制说明。")
         st.caption("本报告采用文本与表格；图表请在可视化页面导出。AI 读图报告在 AI 模块单独下载并包含原图。")
-        fc_analysis = _analyze_forecast(fc_df) if has_fc else None
+        fc_analysis = None
+        if has_fc:
+            if "data" in result and "requested_at" in result:
+                fc_analysis = analyze_context(result)
+                fc_df = forecast_export_frame(result)
+                fc_df.attrs.update(requested_at=result["requested_at"],
+                                   instant_range=(result["data"].timestamp.min(), result["data"].timestamp.max()))
+            else:
+                fc_analysis = _analyze_forecast(fc_df)
         # 内容模板更新后使已有会话中的预览和下载一并失效。
-        report_key = ("report-content-20261028-3", analysis_key(df), df_fingerprint(fc_df), source, report_style,
+        report_key = ("report-content-20261229", analysis_key(df), df_fingerprint(fc_df), source, report_style,
+                      repr(fc_analysis),
                       repr(st.session_state.get("life_indices")), repr(warnings_list), score, repr(assessment["notes"]))
         if st.session_state.get("_report_fp") != report_key:
             st.session_state.pop("report_data", None)

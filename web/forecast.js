@@ -71,6 +71,7 @@ function advice(data) {
     </header>
     <section class="fc-guide">
       <h3>生活出行指南</h3>
+      <small class="muted">穿衣和体感参考当前或最近预报。运动、晾晒和雨具提示参考查询后 72 小时，风险时段优先。紫外线仅按天气码粗估。</small>
       ${life.length ? `<dl class="fc-life">${life.map(v => `<div>
         <dt data-index-name="${esc(v.name)}">${esc(v.name)}</dt>
         <dd><strong>${esc(v.level)}</strong> <span class="fc-score">· ${esc(typeof v.score === 'number' ? +v.score.toFixed(1) : v.score)}</span></dd>
@@ -84,14 +85,14 @@ function advice(data) {
           ${metric('change', '日最高气温变化', units(trend.diff_mean, ' °C'), Number.isFinite(trend.diff_mean)
           ? `末段与首段各 ${trend.block_days} 日均值之差` : '有效日数不足')}
           ${metric('variation', '日际波动', trend.volatility, '标准差 ' + units(trend.overall_std, ' °C'))}
-          ${metric('high', '最长连续高温', p.consecutive_hot + ' 天', p.hot_streak.length ? p.hot_streak.at(0) + ' 起' : '')}
+          ${metric('high', '查询后最长连续高温', p.consecutive_hot + ' 天', p.hot_streak.length ? p.hot_streak.at(0) + ' 起' : '')}
           ${metric('range', '最大日较差', units(p.diurnal.max_range[0], ' °C'), p.diurnal.max_range[1])}
       </div>
       ${Number.isFinite(trend.diff_std) ? `<p class="fc-method">首尾两段日最高气温标准差的平方和开方为 ${units(trend.diff_std,' °C')}。</p>` : ''}
       <dl class="fc-extra">
           ${extra('range', '平均日较差', units(p.diurnal.mean_range, ' °C'))}
           ${extra('warmNight', '最低气温达到 25°C', `共 ${p.diurnal.warm_nights} 天`)}
-          ${extra('rain', '最长连续降水', p.consecutive_rain + ' 天', p.precip_summary)}
+          ${extra('rain', '最长连续降水', p.consecutive_rain + ' 天', p.precip_summary || '仅统计降水时次完整的自然日')}
           ${p.max_6h_precip ? extra('rainWindow', '最大 6 小时分段降水', units(p.max_6h_precip[0], ' mm'), `从 ${dateText(p.max_6h_precip[1])} 起`) : ''}
       </dl>
     </section>
@@ -120,7 +121,7 @@ function verificationForm(data) {
       <label>预报站号<input name="fc_station" placeholder="多站点时填写"></label>
       <label>观测站号<input name="station" placeholder="多站点时填写"></label>
       <button class="primary">运行预报验证</button></form>
-    <small class="muted">支持 CSV、TXT、XLSX。单个文件最多 20 MiB，总请求不超过 25 MiB。按北京时间整点配对，每小时取首次记录。请提供时间列和至少一个共同气象要素。</small>
+    <small class="muted">支持 CSV、TXT、XLSX。单个文件最多 20 MiB，总请求不超过 25 MiB。仅配对北京时间同一整点的地面资料，跳过非整点和冲突时次。time_utc 按 UTC 转换。降水须为截至该整点的前一小时量。</small>
     <div class="fc-validation stack" aria-live="polite"></div></details>`;
 }
 
@@ -168,7 +169,8 @@ function bindVerification(root, request_id) {
         return {'变量': name, MAE: units(m.mae, '', 3), RMSE: units(m.rmse, '', 3),
           '偏差（预报 − 对照）': units(m.bias, '', 3), '相关系数 r': units(m.r, '', 3), '样本数': m.n};
       });
-      output.innerHTML = `<h3>配对时次 ${data.count} 个</h3>${table(rows)}
+      output.innerHTML = `<h3>有效配对时次 ${data.count} 个</h3>${table(rows)}
+        ${(data.notes || []).map(text => `<small class="muted">${esc(text)}</small>`).join('')}
         <label>查看变量<select>${Object.entries(data.variables).map(([key,name]) =>
           `<option value="${esc(key)}">${esc(name)}</option>`).join('')}</select></label>
         <div class="fc-pairs grid"><div></div><div></div></div><div class="fc-overlay"></div>`;
@@ -268,7 +270,7 @@ function airPanel(data) {
   if (data.air) return `<section class="panel stack"><div class="row fc-heading"><h2>空气质量预报</h2>
     <span class="fc-source">模式估算 · ${esc(data.aq_standard)}</span></div>
     <p class="muted">${esc(a.source)} · ${dateText(a.start)} 至 ${dateText(a.end)} · ${a.count} 个有效时次</p>
-    <div data-air></div><small class="muted">按六项污染物逐时模式浓度估算 AQI，不代表站点实况。
+    <div data-air></div><small class="muted">按六项污染物逐时模式浓度估算 AQI，PM2.5 和 PM10 使用 24 小时对应断点。模式估算不代表站点实况。
     ${a.partial ? '部分时次缺少污染物，仅在剩余要素估算值超过 100 时显示。' : ''}未覆盖时段不外推。</small></section>`;
   if (a.kind === 'observed') return `<section class="panel fc-observed">
     <div><h2>空气质量 · 城市监测</h2><p>${esc(a.city)} · ${esc(dateText(a.valid_at))} 北京时间</p>
@@ -299,7 +301,7 @@ function forecasts(data) {
       <label><input name="apparent" type="checkbox" ${c.provider === 'dynamical' ? 'disabled' : 'checked'}>
         体感温度${c.provider === 'dynamical' ? '（暂无）' : ''}</label></form>
     <div data-trend></div><small class="muted" data-window></small>
-    <small class="muted">摘要按降水区间的结束时间筛选，逐日预报按自然日合计。两者在日期交界处可能有差异。</small>
+    <small class="muted">按北京时间自然日统计。逐时量取 01 时至次日 00 时，CSV 保留区间起点和结束时刻，末尾可多一条只含降水的次日 00 时记录。跨日三小时量单列，不拆入逐日合计。</small>
     ${current ? `<details><summary>${current.fallback ? '最近预报时次' : '当前模式天气'} · ${esc(dateText(current.valid_at))}</summary>
       <div class="fc-metrics">${metric('high', '气温',units(current.temperature,' °C'))}${metric('change', '体感温度',units(current.apparent_temperature,' °C'))}
       ${metric('humidity', '相对湿度',units(current.humidity,' %',0))}${metric('wind', '10 m 风速',units(current.wind_speed,' m/s'))}</div></details>` : ''}

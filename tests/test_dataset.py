@@ -40,10 +40,15 @@ def test_canonicalize_is_idempotent():
     assert once.equals(twice)
 
 
-def test_canonicalize_drops_duplicate_columns_after_rename():
+def test_canonicalize_rejects_conflicting_aliases_and_combines_compatible_values():
     df = pd.DataFrame({"pm25": [1.0], "pm2_5": [2.0]})
-    out = dataset.canonicalize(df)
-    assert list(out.columns) == ["pm25"]
+    with pytest.raises(dataset.ColumnConflict, match="pm25.*pm2_5"):
+        dataset.canonicalize(df)
+    compatible = pd.DataFrame({"pm25": [1., 2., None], "pm2_5": [1., None, 3.]})
+    for frame in [compatible, compatible.iloc[:, ::-1]]:
+        out = dataset.canonicalize(frame)
+        assert list(out.columns) == ["pm25"]
+        assert out.pm25.tolist() == [1., 2., 3.]
 
 
 def test_prepare_import_carries_metadata():

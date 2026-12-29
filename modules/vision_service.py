@@ -6,11 +6,15 @@ never credentials, image bytes or internal reasoning text. Retrieval never gener
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
+from functools import wraps
 import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
+import weakref
 
 import requests
 
@@ -26,8 +30,60 @@ DEFAULT_PROFILE = "deepseek"
 _RETIRED_MODELS = {"terra": "gpt-6.1-terra", "sol": "gpt-6.1-sol"}
 OUTPUT_CAP = 32768
 WAIT_SECONDS = 180
+POLL_FAILURE_LIMIT = 3
 ACTIVE_STATES = {"reserved", "submitting", "queued", "in_progress", "unknown"}
 RESPONSE_ID = re.compile(r"resp_[A-Za-z0-9_-]{1,200}\Z")
+
+_owner_locks = weakref.WeakValueDictionary()
+_owner_lock_guard = threading.Lock()
+
+
+@contextmanager
+def owner_guard(owner):
+    """Serialise this account's journal updates across browser sessions in one worker."""
+    with _owner_lock_guard:
+        lock = _owner_locks.setdefault(str(owner), threading.RLock())
+    with lock:
+        yield
+
+
+def _guarded(method):
+    @wraps(method)
+    def run(self, owner, *args, **kwargs):
+        with owner_guard(owner):
+            return method(self, owner, *args, **kwargs)
+    return run
+
+
+class SubmissionNotStarted(Exception):
+    """The initial checkpoint failed before any provider request could be sent."""
+
+
+def can_stop_tracking(job):
+    if job.get("acknowledged") or job["status"] not in ACTIVE_STATES:
+        return False
+    return (job["status"] == "unknown"
+            or job.get("poll_failures", 0) >= POLL_FAILURE_LIMIT
+            or time.time() - job["created_at"] >= WAIT_SECONDS)
+
+
+def minimum_budget(images, profile, prompt):
+    """Cover the same input estimate and margin as quota_budget, plus positive output."""
+    from modules.chart_core import SAFETY_MARGIN_TOKENS, estimate_image_tokens
+    return estimate_image_tokens(images, profile) + len(prompt.encode("utf-8")) + 800 + SAFETY_MARGIN_TOKENS + 1
+
+
+def output_budget(reservation, minimum):
+    """The minimum already includes one output token."""
+    return min(OUTPUT_CAP, max(0, reservation["reserved_tokens"] - minimum + 1))
+
+
+def budget_preview(images):
+    """Allow local note edits to update the estimate without sending draft notes."""
+    prompt = build_prompt(images)
+    extra = len(build_prompt(images, "a").encode()) - len(prompt.encode()) - 1
+    return {"minimumBudget": {key: minimum_budget(images, key, prompt) for key in PROFILES},
+            "notePrefixBytes": extra}
 
 
 def resolve_config(profile=DEFAULT_PROFILE, secret_getter=None, env_path=None, *, for_poll=False):
@@ -135,7 +191,7 @@ def _read_response(response):
 def _apply_response(job, data):
     if job.get("response_id") and data["id"] != job["response_id"]:
         raise ValueError("返回的任务编号与原请求不一致")
-    job.update(response_id=data["id"], status=data["status"], updated_at=time.time(), last_error="")
+    job.update(response_id=data["id"], status=data["status"], updated_at=time.time(), last_error="", poll_failures=0)
     if job["status"] in {"completed", "incomplete", "failed", "cancelled"}:
         # A progress update may contain partial usage. Only a final count can settle the job.
         job["usage"] = normalize_usage(data.get("usage"))
@@ -165,12 +221,14 @@ class JobStore:
         owner_hash = hashlib.sha256(str(owner).encode()).hexdigest()
         return self.root / owner_hash / (str(call_id) + ".json")
 
+    @_guarded
     def load(self, owner, call_id):
         data = json.loads(self._path(owner, call_id).read_text(encoding="utf-8"))
         if data.get("owner_hash") != hashlib.sha256(str(owner).encode()).hexdigest() or data.get("call_id") != str(call_id):
             raise ValueError("任务归属不一致")
         return data
 
+    @_guarded
     def save(self, owner, job):
         path = self._path(owner, job["call_id"])
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,6 +239,7 @@ class JobStore:
             os.fsync(f.fileno())
         os.replace(temp, path)
 
+    @_guarded
     def waiting(self, owner):
         if not owner:
             return []
@@ -189,6 +248,7 @@ class JobStore:
         return sorted([j for j in jobs if not j.get("acknowledged") or not j.get("settled")],
                       key=lambda j: j["created_at"], reverse=True)
 
+    @_guarded
     def submit(self, owner, call_id, cfg, prompt, images, max_tokens, fingerprint):
         from modules.ai_report_model import freeze_images
         from modules.vision_transport import _VISION_SYSTEM_PROMPT
@@ -199,18 +259,12 @@ class JobStore:
         if cap <= 0 or not 1 <= len(images) <= 5:
             raise ValueError("本次输出预算或图片数量无效")
         path = self._path(owner, call_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
         job = {"call_id": str(call_id), "owner_hash": path.parent.name, "profile": cfg["profile"],
                "model": cfg["model"], "reasoning_effort": cfg["reasoning_effort"], "base_url": cfg["base_url"],
                "output_cap": cap, "created_at": time.time(), "updated_at": time.time(), "status": "submitting",
                "response_id": None, "usage": {}, "settled": False, "usage_recorded": False,
                "fingerprint": fingerprint, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                "sources": [{k: v for k, v in i.items() if k != "data_bytes"} for i in freeze_images(images)]}
-        # Existing or interrupted jobs cannot be silently submitted a second time.
-        with path.open("x", encoding="utf-8") as f:
-            json.dump(job, f, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
         payload = {"model": cfg["model"], "background": True, "store": True,
                    "max_output_tokens": cap, "reasoning": {"effort": cfg["reasoning_effort"]},
                    "text": {"format": {"type": "json_schema", "name": "weather_chart_report", "strict": True,
@@ -218,6 +272,27 @@ class JobStore:
                    "input": [{"role": "system", "content": _VISION_SYSTEM_PROMPT},
                      {"role": "user", "content": [{"type": "input_text", "text": prompt}] +
                       [{"type": "input_image", "image_url": image_to_data_url(i["data_bytes"], i["mime"])} for i in images]}]}
+        # An existing journal may already represent a paid request. Never refund
+        # or resubmit that ID. A failed first write cannot have sent a request.
+        created = False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf-8") as f:
+                created = True
+                json.dump(job, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+        except FileExistsError:
+            if path.is_file():
+                raise
+            raise SubmissionNotStarted() from None
+        except (OSError, ValueError, TypeError):
+            if created:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise SubmissionNotStarted() from None
         try:
             response = requests.post(cfg["base_url"] + "/responses",
                 headers={"Authorization": "Bearer " + cfg["api_key"]}, json=payload,
@@ -240,17 +315,31 @@ class JobStore:
         self.save(owner, job)
         return job
 
+    @_guarded
+    def stop_tracking(self, owner, call_id):
+        """Record the explicit decision before settlement. Never cancel upstream."""
+        job = self.load(owner, call_id)
+        if not can_stop_tracking(job):
+            raise ValueError("任务状态已变更，暂不能结束追踪。")
+        job.update(status="tracking_ended", usage={}, updated_at=time.time(),
+                   failure_notice="已结束本地追踪。服务商的任务可能仍在运行，工作台不会再取回该任务。")
+        self.save(owner, job)
+        return job
+
+    @_guarded
     def poll(self, owner, call_id, cfg):
         job = self.load(owner, call_id)
-        if job["status"] not in ACTIVE_STATES or not job.get("response_id"):
+        if job["status"] not in ACTIVE_STATES or job.get("acknowledged") or not job.get("response_id"):
             return job
-        if not RESPONSE_ID.fullmatch(job["response_id"]) or cfg["model"] != job["model"] or cfg["base_url"] != job["base_url"]:
-            raise ValueError("任务配置或编号不一致")
         try:
+            if (not cfg or not RESPONSE_ID.fullmatch(job["response_id"]) or cfg["model"] != job["model"]
+                    or cfg["base_url"] != job["base_url"]):
+                raise ValueError("任务配置或编号不一致")
             response = requests.get(job["base_url"] + "/responses/" + job["response_id"],
                 headers={"Authorization": "Bearer " + cfg["api_key"]}, timeout=(10, 20), allow_redirects=False)
             _apply_response(job, _read_response(response))
         except Exception as exc:
             job["last_error"] = type(exc).__name__
+            job["poll_failures"] = job.get("poll_failures", 0) + 1
         self.save(owner, job)
         return job

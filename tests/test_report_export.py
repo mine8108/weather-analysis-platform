@@ -49,6 +49,25 @@ def test_professional_report_contains_warning_section():
     xml = _document_xml(blob)
     assert "高温" in xml
     assert "Ⅱ级" in xml
+    detail = "站点 001，观测截至 2001-07-01 23:00，" + "有效观测资料，" * 10 + "日最高气温 39℃"
+    full = export_report_word(_df(), [dict(WARNINGS[0], detail=detail)], 85.0, source="测试数据")
+    assert _document_xml(full).count(detail) == 1
+
+
+def test_professional_report_keeps_rows_intact_and_repeats_only_data_headers():
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    doc = Document(io.BytesIO(export_report_word(_df(), WARNINGS, 85.0, source="测试数据")))
+    assert len(doc.tables) >= 2
+    for n, table in enumerate(doc.tables):
+        for i, row in enumerate(table.rows):
+            props = row._tr.trPr
+            assert props.find(qn("w:cantSplit")) is not None
+            assert (props.find(qn("w:tblHeader")) is not None) == (n > 0 and i == 0)
+    toc = [p for p in doc.paragraphs if p.text.strip().startswith("•")]
+    assert len(toc) > 1 and all(p.paragraph_format.keep_with_next for p in toc[:-1])
+    assert not toc[-1].paragraph_format.keep_with_next
 
 
 def test_plain_report_generates_docx():
@@ -76,15 +95,18 @@ def test_professional_toc_matches_continuous_body_sections():
     from docx import Document
 
     cases = [
-        (None, _df(), [], None, ["报告说明", "数值预报概况", "技术说明"]),
-        (_df(), None, [], None, ["报告说明", "观测数据统计摘要", "技术说明"]),
-        (_df(), _df(), WARNINGS, {"clothing": {"level": "夏装"}},
-         ["报告说明", "观测数据统计摘要", "事件检测与预警", "数值预报概况",
-          "生活出行指南", "技术说明", "防御建议"]),
-        (None, None, [], None, ["报告说明", "技术说明"]),
+        (None, _df(), [], None, None, ["报告说明", "数值预报概况", "技术说明"]),
+        (_df(), None, [], None, None, ["报告说明", "观测数据统计摘要", "技术说明"]),
+        (_df(), _df(), WARNINGS, None, {"clothing": {"level": "夏装"}},
+         ["报告说明", "观测数据统计摘要", "观测时段事件回顾", "数值预报概况",
+          "生活出行指南", "技术说明"]),
+        (_df(), _df(), WARNINGS, {"warnings": WARNINGS}, {"clothing": {"level": "夏装"}},
+         ["报告说明", "观测数据统计摘要", "观测时段事件回顾", "数值预报概况",
+          "生活出行指南", "技术说明", "预报时段防御建议"]),
+        (None, None, [], None, None, ["报告说明", "技术说明"]),
     ]
-    for obs, forecast, warnings, life, names in cases:
-        blob = export_report_word(obs, warnings, 0, forecast_df=forecast, life_indices=life)
+    for obs, forecast, warnings, analysis, life, names in cases:
+        blob = export_report_word(obs, warnings, 0, forecast_df=forecast, forecast_analysis=analysis, life_indices=life)
         doc = Document(io.BytesIO(blob))
         expected = [f"{number}、{name}" for number, name in zip("一二三四五六七", names)]
         first_body = next(i for i, p in enumerate(doc.paragraphs)

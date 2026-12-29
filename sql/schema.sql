@@ -20,6 +20,13 @@ create table if not exists public.datasets (
 
 create index if not exists datasets_user_idx on public.datasets (user_id);
 
+-- revision 是云端行版本，与 CSV 数据格式版本、浏览器工作区版本相互独立。
+-- 已有行从版本 1 开始。只保留一次覆盖前的快照，沿用原行的 RLS 和删除策略。
+alter table public.datasets
+    add column if not exists revision bigint not null default 1,
+    add column if not exists previous_name text,
+    add column if not exists previous_csv_text text;
+
 -- 安全修复（S4）：名称也占用存储，必须有长度上限，否则可以用 name 字段
 -- 绕过 save_dataset 的配额（配额此前只统计 csv_text）。
 do $$
@@ -323,7 +330,9 @@ begin
         return 0;
     end if;
     return coalesce(
-        (select sum(octet_length(csv_text) + octet_length(name))
+        (select sum(octet_length(csv_text)::bigint + octet_length(name)
+                    + coalesce(octet_length(previous_csv_text), 0)
+                    + coalesce(octet_length(previous_name), 0))
            from public.datasets
           where user_id = p_user_id), 0);
 end;
@@ -536,10 +545,13 @@ grant execute on function public.get_gfs_cache(text) to service_role;
 --    并撤销 authenticated 对 datasets 表的直插/直改权限，
 --    杜绝绕过应用直接写大 CSV 的存储滥用路径。
 -- ============================================================
+-- 旧客户端仍可用三参新建。禁止保留绕过行版本核验的旧覆盖入口。
+drop function if exists public.save_dataset(uuid, text, text);
 create or replace function public.save_dataset(
     p_dataset_id uuid,
     p_name text,
-    p_csv text
+    p_csv text,
+    p_expected_revision bigint default null
 )
 returns jsonb
 language plpgsql
@@ -552,6 +564,9 @@ declare
     v_quota bigint := 10485760;
     v_new_bytes bigint;
     v_row_id uuid;
+    v_revision bigint;
+    v_before_bytes bigint;
+    v_unchanged boolean;
     v_count int;
 begin
     if v_uid is null then
@@ -563,7 +578,7 @@ begin
     if char_length(p_name) > 200 then
         return jsonb_build_object('ok', false, 'error', '名称过长');
     end if;
-    v_new_bytes := octet_length(p_csv) + octet_length(p_name);
+    v_new_bytes := octet_length(p_csv)::bigint + octet_length(p_name);
     -- 老用户可能没有 profiles 行，先幂等补行再锁。
     insert into public.profiles (user_id) values (v_uid)
     on conflict (user_id) do nothing;
@@ -581,7 +596,28 @@ begin
     if p_dataset_id is null and v_count >= 200 then
         return jsonb_build_object('ok', false, 'error', '数据集数量已达上限');
     end if;
-    select coalesce(sum(octet_length(csv_text) + octet_length(name)), 0)
+    if p_dataset_id is not null then
+        select revision, octet_length(csv_text)::bigint + octet_length(name),
+               name = p_name and csv_text = p_csv
+          into v_revision, v_before_bytes, v_unchanged
+          from public.datasets
+         where id = p_dataset_id and user_id = v_uid
+           for update;
+        if not found then
+            return jsonb_build_object('ok', false, 'error', '数据集不存在或无权修改');
+        end if;
+        if p_expected_revision is distinct from v_revision then
+            return jsonb_build_object('ok', false, 'error', '版本冲突');
+        end if;
+        -- 重复保存相同内容不应挤掉可恢复的上一版，也不增加用量。
+        if v_unchanged then
+            return jsonb_build_object('ok', true, 'id', p_dataset_id, 'revision', v_revision);
+        end if;
+        v_new_bytes := v_new_bytes + v_before_bytes;
+    end if;
+    select coalesce(sum(octet_length(csv_text)::bigint + octet_length(name)
+                         + coalesce(octet_length(previous_csv_text), 0)
+                         + coalesce(octet_length(previous_name), 0)), 0)
       into v_used
       from public.datasets
      where user_id = v_uid
@@ -592,23 +628,24 @@ begin
     if p_dataset_id is null then
         insert into public.datasets (user_id, name, csv_text)
         values (v_uid, p_name, p_csv)
-        returning id into v_row_id;
+        returning id, revision into v_row_id, v_revision;
     else
         update public.datasets
-           set name = p_name, csv_text = p_csv
-         where id = p_dataset_id and user_id = v_uid
-        returning id into v_row_id;
+           set previous_name = name, previous_csv_text = csv_text,
+               name = p_name, csv_text = p_csv, revision = revision + 1
+         where id = p_dataset_id and user_id = v_uid and revision = p_expected_revision
+        returning id, revision into v_row_id, v_revision;
         if v_row_id is null then
-            return jsonb_build_object('ok', false, 'error', '数据集不存在或无权修改');
+            return jsonb_build_object('ok', false, 'error', '版本冲突');
         end if;
     end if;
-    return jsonb_build_object('ok', true, 'id', v_row_id);
+    return jsonb_build_object('ok', true, 'id', v_row_id, 'revision', v_revision);
 end;
 $$;
 
 -- 安全修复（P2-2）：先收回默认的 PUBLIC 执行权，再按需授予
-revoke execute on function public.save_dataset(uuid, text, text) from public, anon;
-grant execute on function public.save_dataset(uuid, text, text) to authenticated, service_role;
+revoke execute on function public.save_dataset(uuid, text, text, bigint) from public, anon;
+grant execute on function public.save_dataset(uuid, text, text, bigint) to authenticated, service_role;
 
 -- ============================================================
 -- 9. 读图配额：按用户、按天的次数与 token 双维度限制
@@ -740,8 +777,9 @@ begin
 end;
 $$;
 
--- 9.2 原子占用次数与当前剩余 token 预算；由可信服务端按调用标识结算。
-create or replace function public.begin_vision_call()
+-- 9.2 同一行锁内先验证最低预算，再占用次数和剩余额度。旧调用方必须先升级。
+drop function if exists public.begin_vision_call();
+create or replace function public.begin_vision_call(p_min_tokens bigint)
 returns jsonb
 language plpgsql
 security definer
@@ -761,6 +799,9 @@ declare
 begin
     if v_uid is null then
         return jsonb_build_object('ok', false, 'allowed', false, 'message', '未登录');
+    end if;
+    if p_min_tokens is null or p_min_tokens < 1 then
+        return jsonb_build_object('ok', false, 'allowed', false, 'message', '缺少有效的最低预算');
     end if;
     -- 老用户可能没有 profiles 行，先幂等补行再锁。
     insert into public.profiles (user_id) values (v_uid)
@@ -797,6 +838,15 @@ begin
             'calls_remaining', greatest(v_calls - v_used_c, 0),
             'tokens_limit', v_tokens, 'tokens_used', v_used_t, 'tokens_remaining', 0,
             'max_tokens_per_call', v_max_call, 'day', v_day);
+    end if;
+
+    if v_budget < p_min_tokens then
+        return jsonb_build_object('ok', true, 'allowed', false, 'reason', 'insufficient_budget',
+            'message', format('本次至少需要 %s token，当前可用 %s。未请求模型，不扣次数。', p_min_tokens, v_budget),
+            'calls_limit', v_calls, 'calls_used', v_used_c,
+            'calls_remaining', greatest(v_calls - v_used_c, 0),
+            'tokens_limit', v_tokens, 'tokens_used', v_used_t, 'tokens_remaining', v_budget,
+            'tokens_reserved', v_reserved, 'max_tokens_per_call', v_max_call, 'day', v_day);
     end if;
 
     insert into public.vision_usage (user_id, day, calls, reserved_tokens)
@@ -855,17 +905,19 @@ $$;
 
 -- 安全修复（沿用 P2-2 的做法）：先收回默认的 PUBLIC 执行权，再按需授予
 revoke execute on function public.get_vision_quota() from public, anon;
-revoke execute on function public.begin_vision_call() from public, anon;
+revoke execute on function public.begin_vision_call(bigint) from public, anon;
 revoke execute on function public.record_vision_usage(bigint, bigint, bigint, bigint) from public, anon;
 grant execute on function public.get_vision_quota() to authenticated, service_role;
-grant execute on function public.begin_vision_call() to authenticated, service_role;
+grant execute on function public.begin_vision_call(bigint) to authenticated, service_role;
 -- 旧版自报用量不能释放预留；关闭旧入口，部署前必须更新客户端。
 revoke execute on function public.record_vision_usage(bigint, bigint, bigint, bigint)
     from authenticated, service_role;
 
 -- 只有可信服务端可结算，避免用户伪造零用量释放预算。
+drop function if exists public.settle_vision_call(uuid, bigint, bigint, bigint, bigint);
 create or replace function public.settle_vision_call(
-    p_call_id uuid, p_prompt bigint, p_completion bigint, p_reasoning bigint, p_total bigint)
+    p_call_id uuid, p_prompt bigint, p_completion bigint, p_reasoning bigint, p_total bigint,
+    p_not_submitted boolean default false)
 returns jsonb language plpgsql security definer set search_path = pg_catalog, pg_temp
 as $$
 declare
@@ -892,17 +944,24 @@ begin
     if v_call.settled then
         return jsonb_build_object('ok', true, 'already_settled', true);
     end if;
+    -- 只允许服务端确认在发送前停止的调用撤销次数。已发出但零用量的请求仍计次。
+    if p_not_submitted and (p_total is distinct from 0 or p_prompt is distinct from 0
+                            or p_completion is distinct from 0 or p_reasoning is distinct from 0) then
+        return jsonb_build_object('ok', false, 'error', 'invalid pre-submit cancellation');
+    end if;
     -- 网络超时/响应未带 usage：按预留全额计入，防止失败风暴返还预算。
     v_t := case when p_total is null then v_call.budget
                 else greatest(p_total, v_p + v_c, 0) end;
     update public.vision_usage
-       set reserved_tokens = reserved_tokens - v_call.budget,
+       set calls = calls - case when p_not_submitted then 1 else 0 end,
+           reserved_tokens = reserved_tokens - v_call.budget,
            total_tokens = total_tokens + v_t,
            prompt_tokens = prompt_tokens + v_p,
            completion_tokens = completion_tokens + v_c,
            reasoning_tokens = reasoning_tokens + v_r, updated_at = now()
      where user_id = v_call.user_id and day = v_call.day
-       and reserved_tokens >= v_call.budget;
+       and reserved_tokens >= v_call.budget
+       and calls > 0;
     if not found then
         return jsonb_build_object('ok', false, 'error', 'missing reservation');
     end if;
@@ -910,9 +969,9 @@ begin
     return jsonb_build_object('ok', true, 'charged_tokens', v_t, 'day', v_call.day);
 end;
 $$;
-revoke execute on function public.settle_vision_call(uuid, bigint, bigint, bigint, bigint)
+revoke execute on function public.settle_vision_call(uuid, bigint, bigint, bigint, bigint, boolean)
     from public, anon, authenticated;
-grant execute on function public.settle_vision_call(uuid, bigint, bigint, bigint, bigint) to service_role;
+grant execute on function public.settle_vision_call(uuid, bigint, bigint, bigint, bigint, boolean) to service_role;
 
 -- 管理员按用户调配额：profiles 的 update 权限此前已从 authenticated 撤销
 -- （见第 2 节的 P0-3 修复），因此只有 service_role（管理员面板）能改这三列。
@@ -1121,6 +1180,10 @@ declare
 begin
     for c in
         select * from (values
+            ('public.datasets', 'datasets_revision_check',
+             $c$revision >= 1 and ((previous_name is null and previous_csv_text is null)
+                 or (previous_name is not null and char_length(previous_name) between 1 and 200
+                     and previous_csv_text is not null and revision > 1))$c$),
             ('public.profiles', 'profiles_role_check',
              $c$"role" in ('user', 'admin')$c$),
             ('public.profiles', 'profiles_storage_quota_check',
@@ -1178,7 +1241,7 @@ end $$;
 --     重跑会重新执行迁移，符合预期。
 -- ============================================================
 insert into public.schema_version (id, version)
-values (1, '2026-12-12')
+values (1, '2026-12-29')
 on conflict (id) do update
     set version = excluded.version,
         applied_at = now();

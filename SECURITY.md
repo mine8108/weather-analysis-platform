@@ -61,3 +61,9 @@ RLS 策略定义于 `sql/schema.sql`，需在 Supabase 控制台 SQL Editor 执�
 - 建议定期在 Supabase 后台轮换 anon / service_role key。
 - Streamlit Cloud 位于美区，国内访问存在延迟；免费层有休眠、内存与并发限制。
 - 任何人可 fork 本库直接部署，建议搭配 LICENSE（MIT）明确归属。
+
+## Pillow 依赖漏洞：临时风险缓解（2026-12-28）
+
+- CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 涉及 Pillow 的 ImageMath 整数运算，可能造成进程异常退出。读图共用入口在两次打开图片时仅启用 PNG、JPEG、WebP 解码器；在完整性校验前检查像素数。运行时代码不使用 ImageMath，回归测试防止直接新增该用法。
+- 这是应用侧风险缓解，不是对 Pillow 的漏洞修复，也不证明其所有依赖路径均不可触达。保留每周与 CI 的 pip-audit 阻断，不增加忽略项。
+- 正式修复版发布后，同步更新 requirements.txt、requirements-web.txt、constraints.txt，并重新进行依赖审计、图片处理与接口回归。[上游公告](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9)

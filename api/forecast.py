@@ -23,23 +23,26 @@ from starlette.routing import Route
 
 from api import forecast_air as airq, weather_sources as sources
 from api.core import download, json_response, reserve_outbound, secret
-from config import LIFE_INDEX_META, WARN_LEVEL_ORDER
+from config import LIFE_INDEX_META
 from modules import gfs_cache, verify
 from modules.chart_theme import apply as apply_theme
 from modules.city_catalog import (
     CITY_LIBRARY, MAX_CITIES, _clean_city_name, _normalize_city, parse_lat_lon,
 )
 from modules.forecast_context import commit_success, make_intent, restore_previous
-from modules.nwp.calc import _analyze_forecast, _calc_life_indices, heat_index
+from modules.nwp.calc import _calc_life_indices, analyze_context, heat_index
 from modules.nwp.contract import (
     _FC_HOURLY, _cache_covers_today, _gfs_cache_coords, _gfs_forecast_cache_key,
     _gfs_df_to_records, _gfs_records_to_df,
 )
 from modules.nwp.figures import _high_temp_72h_panel, _wind_rose_chart, air_quality_aqi_chart
 from modules.nwp.presentation import (
-    daily_forecasts, forecast_figure, forecast_summary, numeric_series, precipitation_windows, temperature_changes,
+    chart_rain_windows, daily_forecasts, forecast_figure, forecast_summary, numeric_series, temperature_changes,
 )
-from modules.nwp.time_window import beijing_time, beijing_times, calendar_forecast, future_hourly_forecast
+from modules.nwp.time_window import (
+    beijing_time, beijing_times, calendar_forecast, calendar_precipitation, forecast_export_frame,
+    forward_rainfall, future_hourly_forecast,
+)
 from modules.report.base import export_data_csv
 from modules.warn_rules import threshold_context
 from modules.weather_scenes import RECOMMENDED, forecast_scene, places, scene_for
@@ -258,21 +261,83 @@ def _check_cams_units(data, interval):
             raise ValueError
 
 
+def _grid_matches(row, city, air):
+    """Allow nearby model cells, including grids on the other side of 180°."""
+    if not isinstance(row, dict):
+        return False
+    lat, lon = number(row.get("latitude")), number(row.get("longitude"))
+    if (lat is None or lon is None or isinstance(row["latitude"], bool) or isinstance(row["longitude"], bool)
+            or not (-90 <= lat <= 90 and -180 <= lon <= 180)):
+        return False
+    # Global CAMS uses a 0.4° grid. GFS uses 0.11° cells and can prefer nearby land.
+    tolerance = .21 if air else .17
+    return (abs(lat - city["lat"]) <= tolerance
+            and abs((lon - city["lon"] + 180) % 360 - 180) <= tolerance)
+
+
+def _beijing_grid(row, city, air):
+    if (not _grid_matches(row, city, air)
+            or row.get("utc_offset_seconds", 28800) != 28800
+            or row.get("timezone", "Asia/Shanghai") != "Asia/Shanghai"):
+        raise HTTPException(502, BAD_DATA)
+
+
+def _matching_rows(batch, raw, air):
+    """The JSON response has no reliable positional identifier. Fail closed on ambiguity."""
+    rows = raw if isinstance(raw, list) else [raw]
+    if len(rows) > len(batch):
+        raise ValueError
+    candidates = [[] for _ in batch]
+    for row in rows:
+        matches = [i for i, city in enumerate(batch) if _grid_matches(row, city, air)]
+        if len(matches) == 1:
+            candidates[matches[0]].append(row)
+    return [items[0] if len(items) == 1 else None for items in candidates]
+
+
+def _current_time(value, as_of):
+    """Require an explicit valid time in the current hour or preceding 60 minutes."""
+    if not isinstance(value, str) or len(value) < 16 or value[10] not in ("T", " "):
+        raise ValueError
+    stamp = beijing_time(datetime.fromisoformat(value))
+    if not pd.Timedelta(0) <= beijing_time(as_of) - stamp < pd.Timedelta(hours=1):
+        raise ValueError
+    return stamp.isoformat(timespec="minutes")
+
+
+def _weather_units(row):
+    units = row.get("current_units") or {}
+    if (units.get("temperature_2m", "°C") != "°C"
+            or units.get("relative_humidity_2m", "%") != "%"
+            or units.get("wind_speed_10m", "m/s") not in ("m/s", "ms")
+            or units.get("precipitation", "mm") != "mm"):
+        raise ValueError
+    for section, keys in (("daily", ("temperature_2m_min", "temperature_2m_max")),
+                          ("hourly", ("temperature_2m",))):
+        if any((row.get(section + "_units") or {}).get(key, "°C") != "°C" for key in keys):
+            raise ValueError
+
+
 def _wall_row(row, air, as_of=None):
     cur = row.get("current") or {}
+    as_of = as_of or datetime.now(BEIJING)
+    valid_at = _current_time(cur.get("time"), as_of)
     if air:
         _check_cams_units(row, "current")
         values = _air_values(cur)
         if values["aqi"] is None:
             raise ValueError
-        return dict(values, source=airq.CAMS_NAME, kind="forecast", valid_at=cur.get("time"))
+        return dict(values, source=airq.CAMS_NAME, kind="forecast", valid_at=valid_at)
+    _weather_units(row)
     temp = number(cur.get("temperature_2m"))
     if temp is None or not -100 <= temp <= 65:
         raise ValueError
-    temps = sources.wall_temperatures(row.get("hourly"), as_of or datetime.now(BEIJING), daily=row.get("daily"))
-    return {"source": "Open-Meteo", "temp": cur.get("temperature_2m"), "humidity": cur.get("relative_humidity_2m"),
-            "wind": cur.get("wind_speed_10m"), "code": cur.get("weather_code"),
-            "is_day": cur.get("is_day", 1), "valid_at": cur.get("time"),
+    humidity, wind = number(cur.get("relative_humidity_2m")), number(cur.get("wind_speed_10m"))
+    temps = sources.wall_temperatures(row.get("hourly"), as_of, daily=row.get("daily"))
+    return {"source": "Open-Meteo", "temp": temp,
+            "humidity": humidity if humidity is not None and 0 <= humidity <= 100 else None,
+            "wind": wind if wind is not None and 0 <= wind <= 300 else None, "code": cur.get("weather_code"),
+            "is_day": cur.get("is_day", 1), "valid_at": valid_at,
             "timezone": row.get("timezone"), "fetched_at": datetime.now(timezone.utc).isoformat(),
             **temps}
 
@@ -293,18 +358,20 @@ def _batch_wall(session, batch, air, dynamic=False):
                           hourly="temperature_2m", models=sources.MODEL)
     raw = _fetch(session, url, params)
     try:
-        rows = sources.results(raw, len(batch)) if dynamic else raw if isinstance(raw, list) else [raw]
-        if len(rows) != len(batch):
-            raise ValueError
+        rows = sources.results(raw, len(batch)) if dynamic else _matching_rows(batch, raw, air)
     except _BAD_ROW:
         raise _failure(url, "batch", started) from None
     found = {}
     as_of = datetime.now(BEIJING)
     for city, row in zip(batch, rows):
         try:
-            wx = sources.dynamical_weather(row, city, as_of) if dynamic else _wall_row(row, air, as_of)
+            if dynamic:
+                wx = sources.dynamical_weather(row, city, as_of)
+            else:
+                _beijing_grid(row, city, air)
+                wx = _wall_row(row, air, as_of)
             found[city_id(city)] = wx
-        except _BAD_ROW:
+        except (HTTPException, *_BAD_ROW):
             LOG.warning("weather provider=%s category=invalid_city", _NAMES[url])
     return found
 
@@ -454,13 +521,28 @@ def _refresh_wall(session, batch, air):
     return found, failures
 
 
+def _valid_wall_time(row, as_of):
+    """A recent cache write cannot extend an upstream observation's validity."""
+    try:
+        delta = beijing_time(as_of) - beijing_time(row.get("valid_at"))
+        if row.get("kind") == "observed":
+            return pd.Timedelta(0) <= delta <= pd.Timedelta(hours=4)
+        if str(row.get("source", "")).startswith("7Timer!"):
+            return abs(delta) <= pd.Timedelta(minutes=90)
+        _current_time(row.get("valid_at"), as_of)
+        return True
+    except _BAD_ROW:
+        return False
+
+
 def _wall_fresh(entry, now, ttl, force):
     # Manual checks still reuse very recent results across sessions. Never reuse
     # yesterday's temperature range as today's, even within the refresh interval.
     if not entry or now - entry[0] >= (min(300, ttl) if force else ttl):
         return False
+    stamp = datetime.now(BEIJING)
     day = entry[1].get("wall_date")
-    return not day or day == datetime.now(BEIJING).date().isoformat()
+    return (not day or day == stamp.date().isoformat()) and _valid_wall_time(entry[1], stamp)
 
 
 def _shared_refresh(session, batch, air, name, ttl, force, started):
@@ -533,11 +615,11 @@ def _wall(session, *, update, force=False):
                     entry = _wall_cache.get((name, key))
                     if entry and (key not in cache or entry[0] > cache[key][0]):
                         cache[key] = entry
+        stamp = datetime.now(BEIJING)
         cache = {k: v for k, v in cache.items() if k in ids and now - v[0] < 7200
+                 and _valid_wall_time(v[1], stamp)
                  and (v[1].get("kind") != "observed" or
-                      (v[1].get("city") == airq.city_name(selected[k]) and now - v[0] < 600
-                       and datetime.now(BEIJING).replace(tzinfo=None)
-                       - datetime.fromisoformat(v[1]["valid_at"]) <= timedelta(hours=4)))}
+                      (v[1].get("city") == airq.city_name(selected[k]) and now - v[0] < 600))}
         pending = [i for i in ids if not _wall_fresh(cache.get(i), now, ttl, force)]
         found = {}
         if pending and visible and update:
@@ -616,23 +698,40 @@ def _gfs(session, city, model, days, as_of, *, start=None, end=None):
     requested = days if window else _fetch_days(days)
     key = _gfs_forecast_cache_key(lat, lon, requested, model, window)
     first = pd.Timestamp(start) if window else beijing_time(as_of).normalize()
+    point = dict(lat=lat, lon=lon)
+
+    def valid_times(frame):
+        times = frame.timestamp
+        return (0 < len(times) <= requested * 24 and times.is_monotonic_increasing
+                and times.is_unique and times.eq(times.dt.floor("h")).all()
+                and times.min() >= first and times.max() < first + pd.Timedelta(days=requested))
 
     def covers(frame):
         return (frame.timestamp.min() == first and _cache_covers_today(frame, days, as_of=as_of)
                 and _has_forecast_days(frame, as_of, days))
 
+    def reusable(frame):
+        meta = frame.attrs.get("weather_metadata", {})
+        grid = {"latitude": meta.get("grid_lat"), "longitude": meta.get("grid_lon")}
+        return (_grid_matches(grid, point, False) and set(FIELDS).issubset(frame)
+                and valid_times(frame) and frame.temperature.between(-100, 65).any()
+                and (window or covers(frame)))
+
     local = session.state.get("gfs_cache")
     if local and local[0] == key and time.monotonic() - local[1] < 3600:
-        if window or covers(local[2]):
+        if reusable(local[2]):
             return local[2]
     rows = gfs_cache.read_from(session.admin, key)
     if rows:
         try:
-            cached = _gfs_records_to_df(rows)
-            if (set(FIELDS).issubset(cached) and cached.temperature.notna().any()
-                    and (window or covers(cached))):
+            # Older shared entries have no returned grid and cannot be verified.
+            head = dict(rows[0])
+            meta = head.pop("_weather_grid")
+            cached = _gfs_records_to_df([head, *rows[1:]])
+            cached.attrs["weather_metadata"] = meta
+            if reusable(cached):
                 return cached
-        except (ValueError, KeyError, TypeError):
+        except _BAD_ROW:
             pass
     # Precipitation probability relies on ensemble products, outside deterministic GFS.
     params = {"latitude": lat, "longitude": lon, "hourly": ",".join(_FC_HOURLY[:-1]),
@@ -644,9 +743,9 @@ def _gfs(session, city, model, days, as_of, *, start=None, end=None):
         params["forecast_days"] = requested
     params["models"] = sources.MODEL
     data = _fetch(session, WEATHER, params)
+    _beijing_grid(data, point, False)
     frame = _hourly(data, FIELDS)
-    if (len(frame) > requested * 24 or frame.timestamp.min() < first
-            or frame.timestamp.max() >= first + pd.Timedelta(days=requested)
+    if (not valid_times(frame)
             or not frame.temperature.between(-100, 65).any()
             or (not window and not covers(frame))):
         raise HTTPException(502, BAD_DATA)
@@ -670,6 +769,7 @@ def _gfs(session, city, model, days, as_of, *, start=None, end=None):
     session.state["gfs_cache"] = (key, time.monotonic(), frame)
     if len(frame) <= 1000 and session.admin is not None:
         rows = _gfs_df_to_records(frame)
+        rows[0]["_weather_grid"] = frame.attrs["weather_metadata"]
         if len(json.dumps(rows).encode()) <= 100_000:
             gfs_cache.save_to(session.admin, key, lat, lon, requested, model, rows)
     return frame
@@ -686,9 +786,12 @@ def _air_forecast(session, city, days, as_of):
                 and cached[2].loc[cached[2].timestamp >= now, "aqi"].notna().any()):
             return cached[2]
     data = _fetch(session, AIR, params)
+    _beijing_grid(data, city, True)
     _check_cams_units(data, "hourly")
-    h = calendar_forecast(_hourly(data, POLLUTANTS), as_of, days)
-    if h.empty or not h.timestamp.dt.floor("h").eq(h.timestamp).all():
+    h = _hourly(data, POLLUTANTS)
+    if (h.empty or not h.timestamp.dt.floor("h").eq(h.timestamp).all()
+            or h.timestamp.min() < now.normalize()
+            or h.timestamp.max() >= now.normalize() + pd.Timedelta(days=days)):
         raise HTTPException(502, BAD_DATA)
     h = h.set_index("timestamp").asfreq("h").reset_index()
     results = [_air_values({raw: row[k] for k, raw in POLLUTANTS.items()}) for _, row in h.iterrows()]
@@ -706,14 +809,18 @@ def _current(session, city):
               "wind_speed_unit": "ms", "temperature_unit": "celsius", "precipitation_unit": "mm"}
     params["models"] = sources.MODEL
     cached = session.state.get("fc_current")
-    if cached and cached[0] == params and time.monotonic() - cached[1] < 600:
+    if (cached and cached[0] == params and time.monotonic() - cached[1] < 600
+            and _valid_wall_time(cached[2], datetime.now(BEIJING))):
         return cached[2]
     data = _fetch(session, WEATHER, params)
-    cur = data.get("current") if isinstance(data, dict) else None
-    if not isinstance(cur, dict) or number(cur.get("temperature_2m")) is None:
-        raise HTTPException(502, BAD_DATA)
+    _beijing_grid(data, city, False)
+    try:
+        reading = _wall_row(data, False)
+    except _BAD_ROW:
+        raise HTTPException(502, BAD_DATA) from None
+    cur = data["current"]
     result = {name: number(cur.get(raw)) for name, raw in FIELDS.items()}
-    result["valid_at"] = cur.get("time")
+    result.update(valid_at=reading["valid_at"], humidity=reading["humidity"], wind_speed=reading["wind"])
     result["is_day"] = number(cur.get("is_day"))
     session.state["fc_current"] = (params, time.monotonic(), result)
     return result
@@ -729,21 +836,20 @@ def _fig(fig, dark):
     return json.loads(apply_theme(fig, dark).to_json())
 
 
-def _trend(context, options, dark):
+def _trend(context, options, dark, *, rain_frame=None):
     frame = context["data"]
     window = options.get("hours", 12)
     if type(window) is not int or window not in (1, 3, 6, 12, 24):
         raise HTTPException(400, "不支持的降水累计窗口。")
-    native = numeric_series(frame, "precipitation_3h").notna()
+    if rain_frame is None:
+        rain_frame = calendar_precipitation(frame, context.get("future_data"))
+    native = numeric_series(rain_frame, "precipitation_3h").notna()
     show_native = options.get("native", True) is True and bool(native.any())
     fig = forecast_figure(frame, apparent=options.get("apparent", True) is True, show_native=show_native,
                           precipitation_hours=window, probability=options.get("probability") is True,
-                          context=context, dark=dark)
+                          context=context, dark=dark, rain_frame=rain_frame)
     fig.update_layout(margin=dict(l=56, r=22, t=65, b=48), height=438, barmode="overlay")
-    windows = precipitation_windows(frame, window)
-    if native.any():
-        last = frame.timestamp[native].min() - pd.Timedelta(hours=3)
-        windows = windows.loc[windows.start < last]
+    windows = chart_rain_windows(rain_frame, window)
     return {"figure": json.loads(fig.to_json()), "hours": window,
             "incomplete": int((~windows["complete"]).sum()), "native": show_native,
             "has_probability": numeric_series(frame, "precipitation_probability").between(0, 100).any()}
@@ -923,7 +1029,7 @@ def _air_panel(air, info, dark):
     if air is not None:
         good = air.loc[air.aqi.notna()]
         details.update(start=good.timestamp.min(), end=good.timestamp.max(), count=len(good),
-                       partial=bool(good.incomplete.any()))
+                       partial=bool(air.incomplete.isna().any() or air.incomplete.any()))
         fig = air_quality_aqi_chart(air, dark=dark, estimate=True)
     return {"air": _fig(fig, dark), "aq_standard": airq.STANDARD, "air_info": details}
 
@@ -938,6 +1044,21 @@ def _air_only(session, body):
     return {**_air_panel(frame, info, _theme(session)), "location": city["zh"], "notices": notices}
 
 
+def assess_forecast(ctx, current, thresholds):
+    """Recompute the page and report from the same query time and current rules."""
+    hours, horizon = future_hourly_forecast(ctx["future_data"], ctx["requested_at"])
+    if current is None and not hours.empty:
+        row = hours.iloc[0]
+        current = {**{k: row.get(k) for k in FIELDS}, "valid_at": row.timestamp, "fallback": True}
+    rain_frame = calendar_precipitation(ctx["data"], ctx["future_data"])
+    with threshold_context(thresholds):
+        analysis = analyze_context(ctx, rain_frame=rain_frame)
+        indices = _calc_life_indices(hours, current, as_of=ctx["requested_at"], complete=horizon["complete"],
+                                     rainfall=forward_rainfall(ctx["future_data"], ctx["requested_at"]),
+                                     longitude=ctx["city"]["lon"])
+    return analysis, indices, current, hours, horizon, rain_frame
+
+
 def _result(session, state):
     ctx = state.get("fc_result_context")
     if not ctx:
@@ -945,20 +1066,14 @@ def _result(session, state):
     frame = ctx["data"]
     dark = _theme(session)
     extra = state["fc_extra"]
-    current, air = extra["current"], extra["air"]
-    hours, horizon = future_hourly_forecast(ctx["future_data"], ctx["requested_at"])
+    air = extra["air"]
+    analysis, indices, current, hours, horizon, rain_frame = assess_forecast(
+        ctx, extra["current"], session.state.get("_custom_thresholds", {}))
     hi = heat_index(numeric_series(hours, "temperature"), numeric_series(hours, "humidity"))
     peaks = {"temperature": numeric_series(hours, "temperature").max(),
              **temperature_changes(hours),
              "apparent": numeric_series(hours, "apparent_temperature").max(),
              "heat_index": float(hi[np.isfinite(hi)].max()) if np.isfinite(hi).any() else None}
-    if current is None and not hours.empty:
-        row = hours.iloc[0]
-        current = {**{k: row.get(k) for k in FIELDS}, "valid_at": row.timestamp, "fallback": True}
-    indices = _calc_life_indices(hours, current, as_of=ctx["requested_at"], complete=horizon["complete"])
-    with threshold_context(session.state.get("_custom_thresholds", {})):
-        analysis = _analyze_forecast(frame)
-    analysis["warnings"].sort(key=lambda warning: WARN_LEVEL_ORDER.get(warning["level"], 9))
     rose, stats = _wind_rose_chart(frame, dark=dark)
     if rose is not None:
         rose.update_layout(height=465, margin=dict(l=30, r=30, t=42, b=8), title_text="",
@@ -967,14 +1082,14 @@ def _result(session, state):
     if heat_fig is not None:
         heat_fig.update_layout(title_text="", margin=dict(l=48, r=72 if heat_fig.layout.shapes else 18, t=48, b=48))
     state.update(fc_analysis=analysis, life_indices=indices, nwp_air_quality_for_analysis=air)
-    summary = forecast_summary(frame)
-    rain3 = numeric_series(frame, "precipitation_3h").dropna()
+    summary = forecast_summary(frame, rain_frame=rain_frame)
+    rain3 = numeric_series(rain_frame, "precipitation_3h").dropna()
     summary.update(three_count=len(rain3), three_total=rain3.sum(min_count=1),
-                   three_start=frame.loc[rain3.index[0], "timestamp"] - pd.Timedelta(hours=3) if len(rain3) else None,
-                   three_end=frame.loc[rain3.index[-1], "timestamp"] if len(rain3) else None)
+                   three_start=rain_frame.loc[rain3.index[0], "timestamp"] - pd.Timedelta(hours=3) if len(rain3) else None,
+                   three_end=rain_frame.loc[rain3.index[-1], "timestamp"] if len(rain3) else None)
     summary["hours"] = ctx["days"] * 24
     summary["precipitation_complete"] &= summary["valid_rain_hours"] == summary["hours"]
-    daily = daily_forecasts(frame, ctx["future_data"])
+    daily = daily_forecasts(frame, ctx["future_data"], rain_frame=rain_frame)
     for day in daily:
         day["art"] = forecast_scene(ctx["city"], day["condition"])
     if current:
@@ -994,7 +1109,8 @@ def _result(session, state):
     return {"context": {k: v for k, v in ctx.items() if k not in ("data", "future_data")},
             "previous": bool(state.get("_forecast_previous_result")), "summary": summary,
             "daily": daily,
-            "current": current, "trend": _trend(ctx, {}, dark), **_air_panel(air, extra.get("air_info"), dark),
+            "current": current, "trend": _trend(ctx, {}, dark, rain_frame=rain_frame),
+            **_air_panel(air, extra.get("air_info"), dark),
             "notices": extra["notices"], "analysis": analysis,
             "life": [{**indices[key], "name": name} for key, (_, name) in LIFE_INDEX_META.items()
                      if key in indices],
@@ -1028,26 +1144,48 @@ def _verification_plots(session, var):
     return [_fig(fig, _theme(session)) for fig in figures]
 
 
-def _paired_frame(frame, station, name):
+def _paired_frame(frame, station, name, *, notes=None):
     from modules.dataset import time_note
+    from modules.observation_validity import analysis_frame, pressure_level_mask
 
+    notes = [] if notes is None else notes
     if time_note(frame):
         raise HTTPException(400, f"{name}资料含系统生成的日期或时刻，请提供完整的真实时间后再检验。")
     if frame is None or frame.empty or "timestamp" not in frame:
         raise HTTPException(400, f"{name}资料缺少有效时间列。")
+    station = str(station or "").strip()
     if "station_id" in frame:
-        stations = frame["station_id"].dropna().astype(str).unique()
-        if len(stations) > 1 or station:
-            if station not in stations:
-                raise HTTPException(400, f"请在{name}站号栏填写文件中的一个站号。")
-            frame = frame.loc[frame.station_id.astype(str) == station]
+        ids = frame.station_id.astype("string").str.strip().replace("", pd.NA)
+        stations = ids.dropna().unique()
+        if not len(stations):
+            raise HTTPException(400, f"{name}站号列全部为空。请补齐站号，确认是单站资料时也可删除空站号列。")
+        if not station and len(stations) == 1:
+            station = stations[0]
+        if station not in stations:
+            raise HTTPException(400, f"请在{name}站号栏填写文件中的一个站号。")
+        if ids.isna().any():
+            notes.append(f"{name}排除 {int(ids.isna().sum())} 条缺站号记录。")
+        frame = frame.loc[ids.eq(station)]
+    elif station:
+        raise HTTPException(400, f"{name}资料缺少站号列，请检查文件或清空站号。")
+    if pressure_level_mask(frame).any():
+        raise HTTPException(400, f"{name}资料含气压层记录，地面验证请先选择地面站或仅上传地面资料。")
     present = [k for k in verify.VERIFY_VARS if k in frame]
     if not present:
         raise HTTPException(400, f"{name}资料至少需要气温、相对湿度、风速或降水中的一项。")
-    data = frame[["timestamp", *present]].copy()
+    data = analysis_frame(frame[["timestamp", *present]].copy())
     data["timestamp"] = beijing_times(data.timestamp)
-    for field in present:
-        data[field] = pd.to_numeric(data[field], errors="coerce")
+    excluded = int((frame[present].notna() & data[present].isna()).to_numpy().sum())
+    if excluded:
+        notes.append(f"{name}排除 {excluded} 个无效要素值。")
+    if "precipitation_3h" in frame:
+        native = pd.to_numeric(frame.precipitation_3h, errors="coerce").notna()
+        if native.any():
+            if "precipitation" in data:
+                data.loc[native, "precipitation"] = np.nan
+            notes.append(f"{name}的 {int(native.sum())} 个原生三小时量不参与逐时降水配对。")
+    if data.timestamp.isna().any():
+        notes.append(f"{name}排除 {int(data.timestamp.isna().sum())} 条无有效时间的记录。")
     data = data.dropna(subset=["timestamp"]).sort_values("timestamp", kind="stable")
     if data.empty:
         raise HTTPException(400, f"{name}资料缺少有效时次。")
@@ -1057,11 +1195,12 @@ def _paired_frame(frame, station, name):
 def _verification(session, body):
     from api.observations import fetch_history, parse_file
 
+    notes = []
     local = body.get("mode") == "local"
     if local:
         if not body.get("forecast"):
             raise HTTPException(400, "请选择本地逐时预报文件。")
-        fc = _paired_frame(parse_file(*body["forecast"])[0], body.get("fc_station"), "预报")
+        fc = _paired_frame(parse_file(*body["forecast"])[0], body.get("fc_station"), "预报", notes=notes)
         model_label = "本地预报"
         first, last = fc.timestamp.min().date(), fc.timestamp.max().date()
     else:
@@ -1090,7 +1229,7 @@ def _verification(session, body):
         obs = session.df
     else:
         raise HTTPException(400, "请选择已导入的观测数据，或上传观测文件。")
-    obs = _paired_frame(obs, body.get("station"), "观测")
+    obs = _paired_frame(obs, body.get("station"), "观测", notes=notes)
     obs = calendar_forecast(obs, start, days)
     if obs.empty:
         raise HTTPException(400, "观测资料不覆盖所选日期。")
@@ -1098,16 +1237,20 @@ def _verification(session, body):
         fc = calendar_forecast(fc, start, days)
     else:
         fc = _gfs(session, city, sources.MODEL, days, start, start=start, end=end)
-    merged = verify.align_obs_fc(obs, fc).sort_values("timestamp")
+    merged = verify.align_obs_fc(obs, fc, notes=notes)
     metrics = verify.compute_metrics(merged)
     variables = {k: verify.VERIFY_VAR_LABELS[k] for k, v in metrics.items() if v["n"] >= 2}
     if not variables:
-        raise HTTPException(400, "未找到至少两组有效整点配对。请检查日期、站点和气象要素。")
+        raise HTTPException(400, "未找到至少两组有效整点配对。请检查日期、站点和气象要素。" + "".join(notes))
+    paired = merged[[f"{k}_obs" for k in variables]].notna().any(axis=1)
+    if not paired.all():
+        notes.append(f"另有 {int((~paired).sum())} 个整点仅包含样本不足两组的要素，不计入有效配对数。")
+        merged = merged.loc[paired]
     cols = ["timestamp"] + [f"{k}_{suffix}" for k in variables for suffix in ("obs", "fc")]
     token = uuid4().hex
     session.state["fc_verification"] = {"merged": merged[cols], "variables": variables,
                                         "model_label": model_label, "token": token}
-    return {"variables": variables, "metrics": metrics, "count": len(merged), "token": token,
+    return {"variables": variables, "metrics": metrics, "count": len(merged), "token": token, "notes": notes,
             "figures": _verification_plots(session, next(iter(variables)))}
 
 
@@ -1151,9 +1294,7 @@ def _dispatch(session, path, body):
         result = _verification_plots(session, body.get("variable"))
     elif path == "download":
         ctx = _require_result(session, body)
-        output = ctx["data"].copy()
-        output["forecast_source"] = ctx["source"]
-        output["init_time_utc"] = ctx["provider_metadata"].get("init_time", "")
+        output = forecast_export_frame(ctx)
         return download(export_data_csv(output), f"forecast_{ctx['city_id']}_{ctx['days']}d.csv",
                         "text/csv")
     else:

@@ -29,6 +29,8 @@ MIN_EDGE_PX = 200                     # 长边下限（低于此无解析价值�
 JPEG_QUALITY = 88
 
 ALLOWED_UPLOAD_TYPES = ["png", "jpg", "jpeg", "webp"]
+# 只允许这三种解码器参与格式识别；不要仅在 Image.open 后检查格式。
+_ALLOWED_IMAGE_FORMATS = ("PNG", "JPEG", "WEBP")
 
 # 可原样提交的输入格式。WebP 不在其中：python-docx 无法把 WebP 嵌进导出的 docx。
 _PASSTHROUGH_MIMES = {"PNG": "image/png", "JPEG": "image/jpeg"}
@@ -120,7 +122,7 @@ def prepare_image(raw, name, *, raw_limit=MAX_RAW_BYTES, image_limit=MAX_IMAGE_B
     原因；成功时 data_bytes 为实际提交给模型的字节，mime 为其真实类型。
 
     编码策略是「能不改就不改」：未触发缩放且输入已是 PNG/JPEG 时原样提交，
-    零重编码、零画质损失；需要重编码时（触发缩放，或输入为 WebP/GIF）
+    零重编码、零画质损失；需要重编码时（触发缩放，或输入为 WebP）
     在 JPEG 与 PNG 中取更小者。
     """
     if not raw:
@@ -135,9 +137,12 @@ def prepare_image(raw, name, *, raw_limit=MAX_RAW_BYTES, image_limit=MAX_IMAGE_B
 
     # 第一步：魔数校验（verify 会消耗文件对象，故随后重新打开）
     try:
-        with Image.open(io.BytesIO(raw)) as probe:
-            if probe.format not in {"PNG", "JPEG", "WEBP"}:
+        with Image.open(io.BytesIO(raw), formats=_ALLOWED_IMAGE_FORMATS) as probe:
+            if probe.format not in _ALLOWED_IMAGE_FORMATS:
                 return _fail(name, "图片格式仅支持 PNG、JPEG 和 WebP", len(raw))
+            if probe.width * probe.height > MAX_PIXELS:
+                return _fail(name, "图片像素数过大（%.0f 万像素，上限 %.0f 万），请先缩小后上传"
+                             % (probe.width * probe.height / 10000.0, MAX_PIXELS / 10000.0), len(raw))
             probe.verify()
     except Image.DecompressionBombError:
         return _fail(name, "图片像素过大，已拒绝解码", len(raw))
@@ -145,7 +150,7 @@ def prepare_image(raw, name, *, raw_limit=MAX_RAW_BYTES, image_limit=MAX_IMAGE_B
         return _fail(name, "不是有效的图片文件（仅支持 PNG / JPEG / WebP）", len(raw))
 
     try:
-        with Image.open(io.BytesIO(raw)) as img:
+        with Image.open(io.BytesIO(raw), formats=_ALLOWED_IMAGE_FORMATS) as img:
             width, height = img.size
             source_format = (img.format or "").upper()
             if width * height > MAX_PIXELS:

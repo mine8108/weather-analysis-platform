@@ -2,6 +2,9 @@
 可视化模块：时间序列图、风向玫瑰图、散点矩阵、综合看板、多站点对比
 """
 
+from html import escape
+
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
@@ -11,68 +14,168 @@ from config import (
     get_beaufort_level, get_wind_direction_name, get_dominant_wind_direction,
     safe_chart, FIELD_LABELS,
 )
+from modules.observation_validity import level_columns, pressure_level_mask
 from modules.design_tokens import color_value, css_var, token_value
 
 
+_MAX_PLOT_POINTS = 3000
+MAX_GROUPS = 30
+
+
+def observation_groups(df, limit=MAX_GROUPS):
+    """同站同层才属于同一序列。超限时由调用方要求缩小范围，不能截掉后面的站。"""
+    if df is None or df.empty:
+        return []
+    levels = level_columns(df)
+    keys = (["station_id"] if "station_id" in df else []) + levels
+    if not keys:
+        return [("单站", df)]
+    grouped = df.groupby(keys, dropna=False, observed=True, sort=True)
+    if grouped.ngroups > limit:
+        return []
+    result = []
+    for _, group in grouped:
+        first = group.iloc[0]
+        station = first.get("station_id", "单站")
+        label = "缺失站号" if pd.isna(station) else str(station)
+        if levels:
+            tags = []
+            for col in levels:
+                value = first[col]
+                if pd.isna(value) or str(value).strip().lower() in ("", "sfc", "surface", "地面"):
+                    continue
+                unit = "Pa" if col.lower() in ("pressure_level_pa", "isobaricinpa") else "hPa"
+                try:
+                    tags.append(f"{float(value):g} {unit}")
+                except (ValueError, TypeError):
+                    tags.append(str(value))
+            if tags:
+                label += " · " + "/".join(tags)
+            elif not pressure_level_mask(group.head(1)).iloc[0]:
+                label += " · 地面"
+        result.append((label, group))
+    return result
+
+
+def _ordered(group):
+    """有时间的序列只在有效时刻上绘图，整组没有时间则沿原行号展示。"""
+    if "timestamp" not in group or not group.timestamp.notna().any():
+        return group
+    return group.loc[group.timestamp.notna()].sort_values("timestamp", kind="stable")
+
+
+def _time_groups(df):
+    # Never mix positional indices and datetimes on the same Plotly axis.
+    if "timestamp" in df and df.timestamp.notna().any():
+        df = df.loc[df.timestamp.notna()]
+    return observation_groups(df)
+
+
 def _safe_xaxis(df):
-    """安全获取 X 轴数据：优先 timestamp 列，降级为 DataFrame 索引"""
-    if "timestamp" in df.columns:
+    if "timestamp" in df and df.timestamp.notna().any():
         return df["timestamp"]
     return df.index
 
 
-_MAX_PLOT_POINTS = 3000
+def _axis_label(df):
+    return "时间" if "timestamp" in df and df.timestamp.notna().any() else "原始行号"
 
 
-def _downsample(df, max_points=_MAX_PLOT_POINTS):
-    """等间隔抽稀，保证大数据量下图表仍可交互（修复 R-28）。
+def _group_color(idx, default):
+    palette = px.colors.qualitative.Plotly
+    return default if idx is None else palette[idx % len(palette)]
 
-    按行等距取样而非随机抽样，保留时间顺序与峰谷形态；数据量未超阈值时
-    原样返回，行为不变。
-    """
+
+def _point_budgets(groups):
+    """短序列保留全部记录，剩余显示点由长序列均分。"""
+    lengths = [len(group) for _, group in groups]
+    remaining = _MAX_PLOT_POINTS
+    for n, i in enumerate(sorted(range(len(groups)), key=lengths.__getitem__)):
+        lengths[i] = min(lengths[i], remaining // (len(groups) - n))
+        remaining -= lengths[i]
+    return lengths
+
+
+def _downsample(df, max_points=_MAX_PLOT_POINTS, fields=None):
+    """在单条序列上分配显示点，保留两端、要素极值和缺测断点后均匀补足。"""
     if df is None or len(df) <= max_points:
         return df
-    step = -(-len(df) // max_points)  # 向上取整
-    return df.iloc[::step]
+    if max_points < 2:
+        return df.iloc[:max(0, max_points)]
+    if fields is None:
+        fields = df.select_dtypes(include="number").columns
+    selected = {0, len(df) - 1}
+    gaps = set()
+    for field in fields:
+        values = df[field]
+        valid = values.notna().to_numpy()
+        if not valid.any():
+            continue
+        first, last = np.flatnonzero(valid)[[0, -1]]
+        for pos in (values.argmin(), values.argmax(), first, last):
+            if len(selected) < max_points:
+                selected.add(int(pos))
+        if not valid.all():
+            gaps.update(np.flatnonzero(~valid & np.r_[True, valid[:-1]]))
+    # Preserve a missing point between two valid ranges whenever the budget allows.
+    for positions in (np.array(sorted(gaps)), np.arange(len(df))):
+        left = max_points - len(selected)
+        if left <= 0:
+            break
+        if not len(positions):
+            continue
+        choices = np.setdiff1d(positions, list(selected), assume_unique=True)
+        if len(choices) > left:
+            choices = choices[((np.arange(left) + .5) * len(choices) / left).astype(int)]
+        selected.update(choices)
+    return df.iloc[sorted(selected)]
+
+
+def _time_series(group, fields, budget, rolling_window=None):
+    """滑动均值基于完整组内记录，抽稀只影响图形。"""
+    display = _ordered(group)[(["timestamp"] if "timestamp" in group else []) + list(fields)]
+    if rolling_window and rolling_window > 1 and len(display) >= rolling_window:
+        source = display[fields[0]]
+        minimum = max(1, (rolling_window + 1) // 2)
+        rolled = source.rolling(rolling_window, min_periods=minimum).mean().where(source.notna())
+        display = display.assign(_rolling=rolled)
+        fields = [*fields, "_rolling"]
+    return _downsample(display, budget, fields=fields)
 
 
 def time_series_chart(df, field, title, color, y_label, unit="", rolling_window=None):
-    """通用时间序列折线图
-
-    rolling_window: 滑动窗口大小（None=仅原始数据, N=添加N期滑动平均虚线）
-    """
-    if field not in df.columns or df[field].dropna().empty:
+    if field not in df or not df[field].notna().any():
         return None
-
-    df = _downsample(df)  # 修复 R-28：超大数据量等间隔抽稀
-    x_data = _safe_xaxis(df)
+    groups = _time_groups(df)
+    if not groups:
+        return None
     fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=x_data,
-        y=df[field],
-        mode="lines+markers",
-        name=title,
-        line=dict(color=color, width=2),
-        marker=dict(size=4),
-        hovertemplate=f"时间: %{{x}}<br>{title}: %{{y:.1f}}{unit}<extra></extra>",
-    ))
-
-    # 添加滑动平均线
-    if rolling_window and rolling_window > 1:
-        rolled = df[field].rolling(window=rolling_window, min_periods=max(1, rolling_window//2)).mean()
+    budgets = _point_budgets(groups)
+    for i, (name, group) in enumerate(groups):
+        if not group[field].notna().any():
+            continue
+        multi = len(groups) > 1
+        prefix = escape(name) + " · " if multi else ""
+        series_color = _group_color(i if multi else None, color)
+        sampled = _time_series(group, [field], budgets[i], rolling_window)
+        x = _safe_xaxis(sampled)
         fig.add_trace(go.Scatter(
-            x=x_data, y=rolled,
-            mode="lines", name=f"{rolling_window}期滑动均线",
-            line=dict(color="#ff7f0e", width=2, dash="dash"),
-            hovertemplate=f"{rolling_window}期均线: %{{y:.1f}}{unit}<extra></extra>",
+            x=x, y=sampled[field], mode="lines+markers",
+            name=prefix + title, legendgroup=str(i),
+            line=dict(color=series_color, width=2), marker=dict(size=4),
+            hovertemplate=f"%{{x}}<br>%{{fullData.name}}: %{{y:.1f}}{unit}<extra></extra>",
         ))
-
+        if "_rolling" in sampled:
+            fig.add_trace(go.Scatter(
+                x=x, y=sampled["_rolling"], mode="lines", legendgroup=str(i),
+                name=prefix + f"{rolling_window}期滑动均线",
+                line=dict(color=series_color, width=2, dash="dash"),
+                hovertemplate=f"%{{fullData.name}}: %{{y:.1f}}{unit}<extra></extra>",
+            ))
     fig.update_layout(
-        title=title,
-        xaxis_title="时间",
-        yaxis_title=f"{title}{f' ({unit})' if unit else ''}",
-        hovermode="x unified",
-        height=350,
+        title=title, xaxis_title=_axis_label(df),
+        yaxis_title=f"{y_label}{f' ({unit})' if unit else ''}",
+        hovermode="x unified", height=350, legend=dict(orientation="h", y=-.24),
         margin=dict(l=40, r=20, t=40, b=40),
     )
     return fig
@@ -137,86 +240,76 @@ def wind_rose_chart(df):
 
 
 def dashboard_view(df):
-    """综合看板：多要素 2x2 布局"""
-    if "timestamp" not in df.columns:
-        # 降级：无时间列仍可尝试用索引渲染
-        pass
-
-    df = _downsample(df)  # 修复 R-28：超大数据量等间隔抽稀
-    x_data = _safe_xaxis(df)
+    """综合看板分站分层绘制。气压与海平面气压保持为两条独立序列。"""
+    groups = _time_groups(df)
+    if not groups:
+        return None
+    specs = {
+        "temperature": ("气温", "temp_color", 1, 1),
+        "pressure": ("气压", "pres_color", 1, 2),
+        "sea_level_pressure": ("海平面气压", "purple", 1, 2),
+        "humidity": ("湿度", "humid_color", 2, 1),
+        "wind_speed": ("风速", "wind_color", 2, 2),
+    }
+    available = [key for key in specs if key in df and df[key].notna().any()]
+    if not available:
+        return None
+    both = {"pressure", "sea_level_pressure"} <= set(available)
+    pressure_title = "海平面气压 (hPa)" if "sea_level_pressure" in available else "气压 (hPa)"
+    if both:
+        pressure_title = "气压与海平面气压 (hPa)"
     fig = make_subplots(
         rows=2, cols=2,
-        subplot_titles=("气温 (℃)", "气压 (hPa)", "相对湿度 (%)", "风速 (m/s)"),
-        vertical_spacing=0.18,
-        horizontal_spacing=0.14,
+        subplot_titles=("气温 (℃)", pressure_title, "相对湿度 (%)", "风速 (m/s)"),
+        vertical_spacing=0.18, horizontal_spacing=0.14,
     )
-
-    # 气温
-    if "temperature" in df.columns:
-        fig.add_trace(
-            go.Scatter(x=x_data, y=df["temperature"], mode="lines+markers",
-                       line=dict(color=color_value("temp_color"), width=2), marker=dict(size=3),
-                       name="气温"),
-            row=1, col=1,
-        )
-        # 5日滑动均温
-        if len(df) >= 5:
-            rolled = df["temperature"].rolling(window=5, min_periods=3).mean()
-            fig.add_trace(
-                go.Scatter(x=x_data, y=rolled, mode="lines",
-                           line=dict(color="#ff7f0e", width=1.5, dash="dash"),
-                           name="5 个样本滑动均温", showlegend=False),
-                row=1, col=1,
-            )
-
-    # 气压
-    if "pressure" in df.columns:
-        fig.add_trace(
-            go.Scatter(x=x_data, y=df["pressure"], mode="lines+markers",
-                       line=dict(color=color_value("pres_color"), width=2), marker=dict(size=3),
-                       name="气压"),
-            row=1, col=2,
-        )
-
-    # 湿度
-    if "humidity" in df.columns:
-        fig.add_trace(
-            go.Scatter(x=x_data, y=df["humidity"], mode="lines+markers",
-                       line=dict(color=color_value("humid_color"), width=2), marker=dict(size=3),
-                       name="湿度"),
-            row=2, col=1,
-        )
-
-    # 风速
-    if "wind_speed" in df.columns:
-        fig.add_trace(
-            go.Bar(x=x_data, y=df["wind_speed"],
-                   marker_color=color_value("wind_color"), name="风速", opacity=0.7),
-            row=2, col=2,
-        )
-
+    multi = len(groups) > 1
+    budgets = _point_budgets(groups)
+    for i, (name, group) in enumerate(groups):
+        visible = [key for key in available if group[key].notna().any()]
+        if not visible:
+            continue
+        sampled = _time_series(group, visible, budgets[i], 5 if "temperature" in visible else None)
+        x = _safe_xaxis(sampled)
+        prefix = escape(name) + " · " if multi else ""
+        for j, key in enumerate(visible):
+            title, token, row, col = specs[key]
+            color = _group_color(i if multi else None, color_value(token))
+            common = dict(x=x, y=sampled[key], name=prefix + title, legendgroup=str(i),
+                          showlegend=(multi and j == 0) or (not multi and both and col == 2 and row == 1),
+                          hovertemplate="%{fullData.name}: %{y:.1f}<extra></extra>")
+            if key == "wind_speed":
+                trace = go.Bar(**common, marker_color=color, opacity=.78)
+            else:
+                dash = "dot" if key == "sea_level_pressure" and both else "solid"
+                trace = go.Scatter(**common, mode="lines+markers", marker=dict(size=3),
+                                   line=dict(color=color, width=2, dash=dash))
+            fig.add_trace(trace, row=row, col=col)
+            if key == "temperature" and "_rolling" in sampled:
+                fig.add_trace(go.Scatter(
+                    x=x, y=sampled["_rolling"], mode="lines", legendgroup=str(i),
+                    line=dict(color=color, width=1.5, dash="dash"),
+                    name=prefix + "5 个样本滑动均温", showlegend=False,
+                ), row=1, col=1)
     fig.update_layout(
-        title="气象要素综合看板",
-        height=540,
-        showlegend=False,
-        hovermode="x unified",
-        margin=dict(l=40, r=20, t=55, b=45),
-        title_y=0.98,
+        title="气象要素综合看板", height=600 if multi or both else 540,
+        showlegend=multi or both, legend=dict(orientation="h", y=-.19), barmode="group",
+        hovermode="x unified", margin=dict(l=40, r=20, t=55, b=45), title_y=0.98,
     )
     fig.update_xaxes(tickangle=-45, nticks=8)
-    fig.update_xaxes(title_text="时间", row=2, col=1)
-    fig.update_xaxes(title_text="时间", row=2, col=2)
+    fig.update_xaxes(title_text=_axis_label(df), row=2, col=1)
+    fig.update_xaxes(title_text=_axis_label(df), row=2, col=2)
     return fig
 
 
 def scatter_matrix(df):
     """散点矩阵分析要素间关系"""
-    plot_fields = ["temperature", "pressure", "humidity", "wind_speed",
+    plot_fields = ["temperature", "pressure", "sea_level_pressure", "humidity", "wind_speed",
                   "so2", "nox", "no2", "pm25", "pm10"]
     available = [f for f in plot_fields if f in df.columns and not df[f].dropna().empty]
     # 修复 R-28：散点矩阵是 O(n²) 子图，变量数与点数都要设上限
     available = available[:6]
-    sub = _downsample(df, 1500)
+    sub = _downsample(df, 1500, fields=available)
 
     if len(available) < 2:
         return None
@@ -224,6 +317,7 @@ def scatter_matrix(df):
     labels = {
         "temperature": "气温 (℃)",
         "pressure": "气压 (hPa)",
+        "sea_level_pressure": "海平面气压 (hPa)",
         "humidity": "相对湿度 (%)",
         "wind_speed": "风速 (m/s)",
         "so2": "SO₂ (μg/m³)",
@@ -320,7 +414,7 @@ def multi_station_comparison(df):
         return None
 
     # 选择对比要素
-    compare_fields = ["temperature", "pressure", "humidity", "wind_speed", "visibility"]
+    compare_fields = ["temperature", "pressure", "sea_level_pressure", "humidity", "wind_speed", "visibility"]
     available = [f for f in compare_fields if f in df.columns]
     if not available:
         return None
@@ -328,6 +422,9 @@ def multi_station_comparison(df):
     field = st.selectbox("选择对比要素", available, key="multi_station_field")
 
     fig, stats_rows = station_summary(df, selected, field)
+    if fig is None:
+        st.info(f"请选择不超过 {MAX_GROUPS} 组站点和层次。")
+        return None
     safe_chart(fig, "多站点对比", use_container_width=True, key="multi_station_chart")
     st.write("**站点统计摘要**")
     if stats_rows:
@@ -336,36 +433,39 @@ def multi_station_comparison(df):
 
 
 def station_summary(df, selected, field):
-    from html import escape
-    station_df_filtered = df[df["station_id"].isin(selected)]
-
+    chosen = df if selected is None else df.loc[df["station_id"].isin(selected)]
+    groups = observation_groups(chosen)
+    if not groups:
+        return None, []
     fig = go.Figure()
-    palette = px.colors.qualitative.Set1
     stats_rows = []
-    for idx, (station, sdf) in enumerate(station_df_filtered.groupby("station_id", sort=True)):
-        values = sdf[field].dropna()
+    budgets = _point_budgets(groups)
+    timed = "timestamp" in chosen and chosen.timestamp.notna().any()
+    for idx, (station, group) in enumerate(groups):
+        values = group[field].dropna()
         if values.empty:
             continue
         stats_rows.append({
-            "站点": str(station), "均值": f"{values.mean():.1f}",
+            "站点": station, "均值": f"{values.mean():.1f}",
             "最大": f"{values.max():.1f}", "最小": f"{values.min():.1f}",
             "记录数": len(values),
         })
-        sdf = _downsample(sdf)
-        color = palette[idx % len(palette)]
+        if timed and not group.timestamp.notna().any():
+            continue
+        sampled = _time_series(group, [field], budgets[idx])
         fig.add_trace(go.Scatter(
-            x=_safe_xaxis(sdf), y=sdf[field],
-            mode="lines+markers", name=escape(str(station)),
-            line=dict(color=color, width=2), marker=dict(size=3),
+            x=_safe_xaxis(sampled), y=sampled[field],
+            mode="lines+markers", name=escape(station),
+            line=dict(color=_group_color(idx, None), width=2), marker=dict(size=3),
         ))
 
-    labels = dict(FIELD_LABELS, no2="NO₂ (μg/m³)")
+    label = FIELD_LABELS.get(field, field)
     fig.update_layout(
-        title=f"多站点 {labels.get(field, field)} 对比",
-        xaxis_title="时间", yaxis_title=labels.get(field, field),
+        title=f"分站与分层对比 · {label}",
+        xaxis_title=_axis_label(chosen), yaxis_title=label,
         hovermode="x unified", height=420,
         margin=dict(l=40, r=20, t=40, b=40),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        legend=dict(orientation="h", y=-.25, x=0),
     )
     return fig, stats_rows
 
@@ -373,7 +473,7 @@ def station_summary(df, selected, field):
 def distribution_histogram(df, selected=None):
     """要素分布直方图（默认含降水量），支持多选要素叠加对比"""
     fields = ["precipitation", "temperature", "humidity", "wind_speed",
-              "pressure", "visibility", "cloud_cover",
+              "pressure", "sea_level_pressure", "visibility", "cloud_cover",
               "so2", "nox", "no2", "tsp", "pm25", "pm10"]
     available = [f for f in fields if f in df.columns and not df[f].dropna().empty]
     if not available:
@@ -385,6 +485,7 @@ def distribution_histogram(df, selected=None):
         "humidity": "相对湿度 (%)",
         "wind_speed": "风速 (m/s)",
         "pressure": "气压 (hPa)",
+        "sea_level_pressure": "海平面气压 (hPa)",
         "visibility": "能见度 (km)",
         "cloud_cover": "总云量",
         "so2": "SO₂ (μg/m³)",
@@ -400,6 +501,7 @@ def distribution_histogram(df, selected=None):
         "humidity": color_value("humid_color"),
         "wind_speed": color_value("wind_color"),
         "pressure": color_value("pres_color"),
+        "sea_level_pressure": color_value("purple"),
         "visibility": color_value("vis_color"),
         "cloud_cover": color_value("purple"),
         "so2": color_value("so2_color"),
@@ -423,16 +525,22 @@ def distribution_histogram(df, selected=None):
     if not selected:
         return None
 
+    groups = observation_groups(df)
+    if not groups:
+        return None
     fig = go.Figure()
-    for f in selected:
-        fig.add_trace(go.Histogram(
-            x=df[f].dropna(),
-            name=labels.get(f, f),
-            opacity=0.6,
-            nbinsx=30,
-            marker_color=colors.get(f, color_value("primary")),
-            hovertemplate=labels.get(f, f) + ": %{x:.2f}<br>频次 %{y}<extra></extra>",
-        ))
+    for i, (name, group) in enumerate(groups):
+        prefix = escape(name) + " · " if len(groups) > 1 else ""
+        for j, f in enumerate(selected):
+            values = group[f].dropna()
+            if values.empty:
+                continue
+            fig.add_trace(go.Histogram(
+                x=values, name=prefix + labels.get(f, f),
+                opacity=0.6, nbinsx=30,
+                marker_color=_group_color(i * len(selected) + j if len(groups) > 1 else None, colors[f]),
+                hovertemplate="%{fullData.name}: %{x:.2f}<br>频次 %{y}<extra></extra>",
+            ))
 
     fig.update_layout(
         barmode="overlay",
@@ -441,7 +549,7 @@ def distribution_histogram(df, selected=None):
         yaxis_title="频次",
         height=420,
         margin=dict(l=40, r=20, t=40, b=40),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        legend=dict(orientation="h", y=-.25, x=0),
     )
     return fig
 
@@ -456,6 +564,7 @@ def precipitation_timeline(df, axes=None):
         "precipitation": ("降水量 (mm)", color_value("rain_color"), "mm", "bar", "sum"),
         "temperature":   ("气温 (℃)",    color_value("temp_color"), "℃",  "line", "mean"),
         "pressure":      ("气压 (hPa)",  color_value("pres_color"), "hPa", "line", "mean"),
+        "sea_level_pressure": ("海平面气压 (hPa)", color_value("purple"), "hPa", "line", "mean"),
         "humidity":      ("相对湿度 (%)", color_value("humid_color"), "%",  "line", "mean"),
         "wind_speed":    ("风速 (m/s)",  color_value("wind_color"), "m/s", "bar", "mean"),
         "visibility":    ("能见度 (km)", color_value("vis_color"),   "km",  "line", "mean"),
@@ -505,55 +614,57 @@ def precipitation_timeline(df, axes=None):
             st.info("请至少选择一个要素")
             return None
 
-    # ---- 聚合 ----
-    needed_cols = ["timestamp"]
-    agg_dict = {}
-    for f in [left_field, right_field]:
-        if f:
-            needed_cols.append(f)
-            agg_mode = field_config[f][4]  # "sum" or "mean"
-            agg_dict[f] = agg_mode
-
-    dff = df[needed_cols].set_index("timestamp").copy()
-    if agg_freq:
-        if "precipitation" in agg_dict:
-            agg_dict["precipitation"] = lambda series: series.sum(min_count=1)
-        dff = dff.resample(agg_freq).agg(agg_dict).dropna(how="all").reset_index()
-    else:
-        dff = dff.reset_index()
-
-    dff = _downsample(dff)
-
-    # ---- 构建图形 ----
-    has_left = left_field is not None
-    has_right = right_field is not None
-
-    # 左右轴不能选择同一要素（会导致 DataFrame 列名重复）
-    if has_left and has_right and left_field == right_field:
-        if axes is not None:
-            return None
-        st.warning("左轴和右轴不能选择同一要素，请选择两个不同的气象要素进行对比")
+    active = [field for field in (left_field, right_field) if field]
+    if not active or len(set(active)) != len(active):
+        if axes is None:
+            st.warning("请选择至少一个要素，左右轴不能重复。")
         return None
-
-    use_dual = has_left and has_right
-
+    groups = observation_groups(df)
+    if not groups:
+        return None
+    use_dual = len(active) == 2
+    fig = make_subplots(specs=[[{"secondary_y": True}]]) if use_dual else go.Figure()
+    multi = len(groups) > 1
+    series = []
+    for name, group in groups:
+        clean = group.dropna(subset=["timestamp"]).sort_values("timestamp", kind="stable")
+        if agg_freq:
+            # Do not add rain belonging to ambiguous timestamps or unidentified stations.
+            if "station_id" in clean and clean.station_id.isna().any():
+                continue
+            clean = clean.loc[~clean.timestamp.duplicated(keep=False)]
+        if clean.empty:
+            continue
+        dff = clean[["timestamp", *active]]
+        if agg_freq:
+            windows = dff.set_index("timestamp").resample(agg_freq)
+            # sum(min_count=1) preserves the distinction between no rain and no data.
+            columns = {field: (windows[field].sum(min_count=1) if field_config[field][4] == "sum"
+                               else windows[field].mean()) for field in active}
+            dff = pd.DataFrame(columns).reset_index()
+        series.append((name, dff))
+    budgets = _point_budgets(series)
+    for i, (name, dff) in enumerate(series):
+        sampled = _downsample(dff, budgets[i], fields=active)
+        for j, field in enumerate(active):
+            if not sampled[field].notna().any():
+                continue
+            label, default, unit, kind, _ = field_config[field]
+            prefix = escape(name) + " · " if multi else ""
+            color = _group_color(i if multi else None, default)
+            _add_dual_trace(fig, sampled, field, prefix + label, color, unit, kind,
+                            bool(j) if use_dual else None, dashed=multi and j > 0)
+    if not fig.data:
+        return None
     if use_dual:
-        fig = make_subplots(specs=[[{"secondary_y": True}]])
-        # 左轴
-        l_name, l_color, l_unit, l_chart, l_agg = field_config[left_field]
-        _add_dual_trace(fig, dff, left_field, l_name, l_color, l_unit, l_chart, False)
-        # 右轴
-        r_name, r_color, r_unit, r_chart, r_agg = field_config[right_field]
-        _add_dual_trace(fig, dff, right_field, r_name, r_color, r_unit, r_chart, True)
+        l_name = field_config[left_field][0]
+        r_name, r_color = field_config[right_field][:2]
         fig.update_yaxes(title_text=l_name, secondary_y=False, gridcolor=token_value("chart-grid"))
         fig.update_yaxes(title_text=r_name, secondary_y=True,
-                         title_font_color=r_color, tickfont_color=r_color)
+                         title_font_color=None if multi else r_color, tickfont_color=None if multi else r_color)
         title = f"{l_name} + {r_name}（双轴）{agg_sel}"
     else:
-        active = left_field or right_field
-        a_name, a_color, a_unit, a_chart, a_agg = field_config[active]
-        fig = go.Figure()
-        _add_dual_trace(fig, dff, active, a_name, a_color, a_unit, a_chart)
+        a_name = field_config[active[0]][0]
         fig.update_yaxes(title_text=a_name, gridcolor=token_value("chart-grid"))
         title = f"{a_name} 时序{agg_sel}"
 
@@ -561,6 +672,7 @@ def precipitation_timeline(df, axes=None):
         title=dict(text=title, x=0.5, xanchor="center", y=0.97, yanchor="top", font=dict(size=14)),
         xaxis_title="时间",
         height=460,
+        barmode="group",
         margin=dict(l=50, r=50, t=50, b=80),
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5),
@@ -570,7 +682,7 @@ def precipitation_timeline(df, axes=None):
     return fig
 
 
-def _add_dual_trace(fig, dff, field, name, color, unit, chart_type, secondary_y=None):
+def _add_dual_trace(fig, dff, field, name, color, unit, chart_type, secondary_y=None, *, dashed=False):
     """添加双要素 trace：bar 或 line，自动选择合适的图表类型
     secondary_y: 仅在 make_subplots 双轴图时传入 True/False，单轴图不传
     """
@@ -579,13 +691,14 @@ def _add_dual_trace(fig, dff, field, name, color, unit, chart_type, secondary_y=
 
     if chart_type == "bar":
         trace = go.Bar(x=x_data, y=y_data, name=name,
-                       marker_color=color, opacity=0.75,
-                       hovertemplate=f"{name}: %{{y:.1f}} {unit}<extra></extra>")
+                       marker_color=color, opacity=0.75, offsetgroup=name,
+                       marker_pattern_shape="/" if dashed else "",
+                       hovertemplate=f"%{{fullData.name}}: %{{y:.1f}} {unit}<extra></extra>")
     else:
         trace = go.Scatter(x=x_data, y=y_data, mode="lines+markers",
                            name=name,
-                           line=dict(color=color, width=2), marker=dict(size=3),
-                           hovertemplate=f"{name}: %{{y:.1f}} {unit}<extra></extra>")
+                           line=dict(color=color, width=2, dash="dash" if dashed else "solid"), marker=dict(size=3),
+                           hovertemplate=f"%{{fullData.name}}: %{{y:.1f}} {unit}<extra></extra>")
 
     if secondary_y is not None:
         fig.add_trace(trace, secondary_y=secondary_y)
@@ -598,93 +711,119 @@ def _render_pollution_panel(df):
     import streamlit as st
     from modules.ui.table import render_table
     st.write("### [大气] 空气质量分析")
-    st.caption(f"基于 {LIMIT_STANDARD_LABEL} 评估 PM2.5/PM10/SO₂/NOx 浓度趋势与达标率"
-               "（此处为浓度达标判定，与 AQI 分指数不是同一张表）")
-
+    st.caption(POLLUTION_NOTE)
     fig, rows = pollution_summary(df)
     if fig is None:
-        st.info("当前数据中未检测到大气污染物字段，请导入含 PM2.5/PM10/SO₂/NOx 的数据。")
+        st.info("需要 PM2.5、PM10、SO₂、NO₂ 或 NOx 浓度数据。多站资料请先选择站点。")
         return
     safe_chart(fig, "污染物浓度时序", key="viz_pollution_ts")
-    st.write("---")
     st.write("**污染物统计摘要**")
     render_table(pd.DataFrame(rows), hide_index=True, key="viz_pollution_table_page")
 
 
-def pollution_summary(df):
-    pollutants = {
-        "pm25": ("PM2.5", color_value("pm25_color"), "μg/m³", 50),
-        "pm10": ("PM10",   color_value("pm10_color"), "μg/m³", 100),
-        "so2":  ("SO₂",    color_value("so2_color"),  "μg/m³", 100),
-        "nox":  ("NOx",    color_value("nox_color"),  "μg/m³", 60),
-    }
-    available = [(k, v) for k, v in pollutants.items()
-                 if k in df.columns and not df[k].dropna().empty]
+POLLUTION_NOTE = (
+    f"曲线为各时次浓度。表格按站点和北京时间自然日对照 {LIMIT_STANDARD_LABEL}，2031 年起切换限值。"
+    "各项每天至少需要 20 个有效整点小时均值，同一时次的冲突值不计。合成时间、缺失站号、气压层和 "
+    "2026-03-01 之前的资料仅作描述。无站号列时按单站处理。NO₂ 和 NOx 分别统计。仅供筛查，不能替代正式评价。"
+)
 
+
+def _pollution_daily(series, times, field):
+    """Group one pollutant at one surface site. Never treat duplicate rows as more hours."""
+    from config import AIR_DAILY_LIMITS, AIR_DAILY_MIN_HOURS
+
+    if times is None:
+        return 0, 0, "—", "仅作描述"
+    usable = times.notna() & times.eq(times.dt.floor("h")) & series.notna()
+    hourly = series.loc[usable].groupby(times.loc[usable]).agg(["min", "max"])
+    unique = hourly.loc[hourly["min"].eq(hourly["max"]), "min"]
+    daily = unique.groupby(unique.index.normalize()).agg(["count", "mean"])
+    daily = daily.loc[daily["count"] >= AIR_DAILY_MIN_HOURS]
+    limits = pd.Series(index=daily.index, dtype="float64")
+    for start, table in AIR_DAILY_LIMITS:
+        limits.loc[limits.index >= pd.Timestamp(start)] = table[field]
+    limits = limits.dropna()
+    if limits.empty:
+        return 0, 0, "—", "没有可评日期"
+    # HJ 663—2026 §6.3.3、表 3。以修约至整数的日均浓度对照限值。
+    assessed = daily.loc[limits.index, "mean"].round(0)
+    count = int(assessed.gt(limits).sum())
+    used = " → ".join(f"{v:g}" for v in limits.unique())
+    return len(assessed), count, used, "有日均超限" if count else "已评日均未超限"
+
+
+def pollution_summary(df):
+    from html import escape
+    from modules.dataset import time_note
+    from modules.nwp.time_window import beijing_times
+    from modules.observation_validity import analysis_frame, level_columns, pressure_level_mask
+
+    pollutants = {
+        "pm25": ("PM2.5", color_value("pm25_color")),
+        "pm10": ("PM10", color_value("pm10_color")),
+        "so2": ("SO₂", color_value("so2_color")),
+        "no2": ("NO₂", color_value("nox_color")),
+        "nox": ("NOx", color_value("nox_color")),
+    }
+    df = analysis_frame(df).reset_index(drop=True)
+    available = [(k, v) for k, v in pollutants.items() if k in df and df[k].notna().any()]
     if not available:
         return None, []
-    sample = _downsample(df)
-    x_data = _safe_xaxis(sample)
-    fig = make_subplots(
-        rows=len(available), cols=1,
-        subplot_titles=[f"{v[0]} ({v[2]})" for _, v in available],
-        vertical_spacing=0.08,
-    )
+    keys = (["station_id"] if "station_id" in df else []) + level_columns(df)
+    grouped = df.groupby(keys, dropna=False, sort=False, observed=True) if keys else [((), df)]
+    if len(grouped) > 30:
+        return None, []
 
-    for i, (field, (label, color, unit, limit)) in enumerate(available, 1):
-        # 添加浓度线
-        fig.add_trace(
-            go.Scatter(x=x_data, y=sample[field], mode="lines",
-                       line=dict(color=color, width=2),
-                       name=label,
-                       hovertemplate=f"{label}: %{{y:.1f}} {unit}"),
-            row=i, col=1,
-        )
-        # 添加标准限值虚线
-        fig.add_trace(
-            go.Scatter(x=[x_data.min(), x_data.max()], y=[limit, limit],
-                       mode="lines", line=dict(color=color, width=1.5, dash="dash"),
-                       name=f"{label} 标准限值", showlegend=False,
-                       hovertemplate=f"{LIMIT_STANDARD_LABEL}: {limit} {unit}"),
-            row=i, col=1,
-        )
-
-    fig.update_layout(
-        title=dict(text=f"污染物浓度时间序列（虚线 = {LIMIT_STANDARD_LABEL}）",
-                   font=dict(size=14), x=0),
-        height=220 * len(available) + 80,
-        showlegend=False,
-        hovermode="x unified",
-        margin=dict(l=40, r=20, t=40, b=40),
-        plot_bgcolor="rgba(0,0,0,0)",
-        paper_bgcolor="rgba(0,0,0,0)",
-    )
+    fig = make_subplots(rows=len(available), cols=1,
+                        subplot_titles=[f"{v[0]} (μg/m³)" for _, v in available], vertical_spacing=.08)
+    rows = []
+    real_time = "timestamp" in df and not time_note(df)
+    upper = pressure_level_mask(df)
+    if real_time:
+        df["timestamp"] = beijing_times(df["timestamp"])
+    for n, (_, group) in enumerate(grouped):
+        station = group["station_id"].iloc[0] if "station_id" in group else "单站"
+        missing = pd.isna(station) or not str(station).strip()
+        name = "缺失站号" if missing else str(station)
+        if upper.loc[group.index].any():
+            name += " · 气压层 " + "/".join(str(group[k].iloc[0]) for k in level_columns(df))
+        can_assess = real_time and not missing and not upper.loc[group.index].any()
+        if "timestamp" in group:
+            group = group.sort_values("timestamp", kind="stable")
+        times = group["timestamp"] if can_assess else None
+        for i, (field, (label, color)) in enumerate(available, 1):
+            vals = group[field].dropna()
+            if vals.empty:
+                continue
+            days, over, limits, status = _pollution_daily(group[field], times, field)
+            rows.append({"站点": name, "污染物": label, "样本均值 (μg/m³)": f"{vals.mean():.1f}",
+                         "峰值 (μg/m³)": f"{vals.max():.1f}", "日均限值 (μg/m³)": limits,
+                         "已评天数": days, "超限天数": over if days else "—",
+                         "超限率": f"{over / days:.1%}" if days else "—", "日均筛查": status})
+            sampled = _downsample(group, max_points=max(2, _MAX_PLOT_POINTS // len(grouped)))
+            if len(sampled) < len(group):
+                keep = sampled.index.union([vals.idxmin(), vals.idxmax()], sort=False)
+                sampled = group.loc[group.index.isin(keep)]
+            identifier = escape(name)
+            fig.add_trace(go.Scatter(
+                x=_safe_xaxis(sampled), y=sampled[field], mode="lines" if len(sampled) > 1 else "markers",
+                line=dict(color=color if len(grouped) == 1 else px.colors.qualitative.Plotly[n % 10], width=2),
+                name=f"{identifier} · {label}", hovertemplate=f"{label} %{{y:.1f}} μg/m³"),
+                row=i, col=1)
+    fig.update_layout(title=dict(text="分站污染物浓度时序", font=dict(size=14), x=0),
+                      height=220 * len(available) + 80, showlegend=len(grouped) > 1,
+                      hovermode="x unified", margin=dict(l=40, r=20, t=40, b=40),
+                      plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)")
     grid_c = token_value("chart-grid")
     fig.update_xaxes(gridcolor=grid_c, zeroline=False)
     fig.update_yaxes(gridcolor=grid_c, zeroline=False)
-    rows = []
-    for field, (label, color, unit, limit) in available:
-        vals = df[field].dropna()
-        if len(vals) == 0:
-            continue
-        exceed_count = (vals > limit).sum()
-        rows.append({
-            "污染物": label,
-            "均值": f"{vals.mean():.1f} {unit}",
-            "峰值": f"{vals.max():.1f} {unit}",
-            "标准限值": f"{limit} {unit}",
-            "超标次数": f"{exceed_count}/{len(vals)}",
-            "超标率": f"{exceed_count/len(vals)*100:.1f}%",
-            "达标状态": "⚠️ 超标" if exceed_count > 0 else "✓ 达标",
-        })
-
     return fig, rows
 
 
 def _get_corr_matrix(df):
     """提取数值字段计算相关系数矩阵"""
     num_fields = [
-        "temperature", "pressure", "humidity", "wind_speed", "visibility",
+        "temperature", "pressure", "sea_level_pressure", "humidity", "wind_speed", "visibility",
         "precipitation", "cloud_cover", "so2", "nox", "no2", "pm25", "pm10"
     ]
     available = [f for f in num_fields if f in df.columns and not df[f].dropna().empty]
@@ -694,7 +833,7 @@ def _get_corr_matrix(df):
 
 
 _CORR_LABELS = {
-    "temperature": "气温", "pressure": "气压", "humidity": "湿度",
+    "temperature": "气温", "pressure": "气压", "sea_level_pressure": "海平面气压", "humidity": "湿度",
     "wind_speed": "风速", "visibility": "能见度", "precipitation": "降水",
     "cloud_cover": "云量", "so2": "SO₂", "nox": "NOx", "no2": "NO₂", "pm25": "PM2.5", "pm10": "PM10",
 }
@@ -715,7 +854,7 @@ def correlation_heatmap(df):
         y=display_labels,
         colorscale="RdBu_r",
         zmid=0,
-        text=[[f"{v:.2f}" for v in row] for row in corr.values],
+        text=[[f"{v:.2f}" if pd.notna(v) else "—" for v in row] for row in corr.values],
         texttemplate="%{text}",
         textfont={"size": 11},
         hoverongaps=False,
@@ -800,14 +939,24 @@ def render_visualization_tab(df, source=""):
                                       label_visibility="collapsed", on_change=lambda: st.session_state.update(
                                           visualization_mode=st.session_state.get("viz_subtab") or subtab_labels[0]))
     active = active or subtab_labels[0]
-    st.caption("时间与单位沿用当前数据集。缺测显示为空缺；大于 3,000 条的部分图表会抽稀，统计和 CSV 保留完整筛选数据。")
+    st.caption("时间与单位沿用当前数据集。时间曲线按站点和层次分配显示点，抽稀保留首尾和极值。"
+               "统计与均线在抽稀前计算，CSV 保留筛选后的原值。")
     with st.popover("导出当前范围数据", icon=":material/download:"):
         download_button("下载观测 CSV", export_data_csv(df), file_name="观测分析当前范围.csv", mime="text/csv", key="viz_filtered_csv")
     active_idx = subtab_labels.index(active) if active in subtab_labels else 0
+    groups = observation_groups(df)
+    if not groups and active_idx != 5:
+        st.info(f"请先筛选站点或缩小范围，图表一次最多展示 {MAX_GROUPS} 组站点与层次。")
+        return
+    if len(groups) > 1 and active_idx in (1, 2):
+        idx = st.selectbox("站点与层次", range(len(groups)), format_func=lambda i: groups[i][0])
+        df = groups[idx][1]
 
     if active_idx == 0:
         # 显示缺失字段提示
-        dashboard_fields = ["temperature", "pressure", "humidity", "wind_speed"]
+        dashboard_fields = ["temperature", "humidity", "wind_speed"]
+        if "sea_level_pressure" not in df or not df.sea_level_pressure.notna().any():
+            dashboard_fields.append("pressure")
         missing = [f for f in dashboard_fields if f not in df.columns or df[f].dropna().empty]
         if missing:
             field_names = {
@@ -870,7 +1019,7 @@ def render_visualization_tab(df, source=""):
         # 单要素时间序列选择
         st.write("---")
         st.write("**单要素时间序列**")
-        ts_fields = ["temperature", "pressure", "humidity", "wind_speed", "visibility", "precipitation",
+        ts_fields = ["temperature", "pressure", "sea_level_pressure", "humidity", "wind_speed", "visibility", "precipitation",
                     "so2", "nox", "tsp", "pm25", "pm10"]
         available_ts = [f for f in ts_fields if f in df.columns and not df[f].dropna().empty]
         if available_ts:
@@ -878,6 +1027,7 @@ def render_visualization_tab(df, source=""):
             ts_config = {
                 "temperature": ("气温", color_value("temp_color"), "℃"),
                 "pressure": ("气压", color_value("pres_color"), "hPa"),
+                "sea_level_pressure": ("海平面气压", color_value("purple"), "hPa"),
                 "humidity": ("相对湿度", color_value("humid_color"), "%"),
                 "wind_speed": ("风速", color_value("wind_color"), "m/s"),
                 "visibility": ("能见度", color_value("vis_color"), "km"),
@@ -909,14 +1059,17 @@ def render_visualization_tab(df, source=""):
 
     if active_idx == 3:
         # 统计摘要
-        stats_fields = ["temperature", "pressure", "humidity", "wind_speed", "visibility",
+        stats_fields = ["temperature", "pressure", "sea_level_pressure", "humidity", "wind_speed", "visibility",
                        "precipitation", "cloud_cover", "so2", "nox", "tsp", "pm25", "pm10"]
         available_stats = [f for f in stats_fields if f in df.columns]
 
         if available_stats:
-            stats = df[available_stats].describe()
-            stats.index = ["总数", "均值", "标准差", "最小值", "25%分位", "50%分位", "75%分位", "最大值"]
-            render_table(stats.round(2), float_precision=2)
+            for name, group in groups:
+                stats = group[available_stats].describe()
+                stats.index = ["总数", "均值", "标准差", "最小值", "25%分位", "50%分位", "75%分位", "最大值"]
+                if len(groups) > 1:
+                    st.text(name)
+                render_table(stats.round(2), float_precision=2)
 
         # 多站点对比
         multi_station_comparison(df)

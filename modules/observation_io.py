@@ -1,11 +1,14 @@
 """Streamlit 页面和独立 API 共用的文件读取及观测转换，用户数据不在这里缓存。"""
+import csv
 import re
 import zipfile
 from io import BytesIO, StringIO
 
 import pandas as pd
 
+from modules import dataset
 from modules.dataset import station_dtypes
+from modules.observation_validity import pressure_level_mask
 
 
 # 安全修复（P-07）：上传资源限制
@@ -47,6 +50,13 @@ def _check_xlsx_bomb(data: bytes) -> None:
         )
 
 
+def _validate_header(names):
+    # pandas renames repeated headers (temp, temp.1) before the import API can see them.
+    named = [str(c).strip() for c in names if c is not None and str(c).strip()]
+    if len(set(named)) != len(named):
+        raise dataset.ColumnConflict("存在重复列名，请先为各列设置不同的名称。")
+
+
 def _read_csv_content(content: bytes) -> pd.DataFrame:
     """按编码回退解析 CSV（SEC-03：限制 nrows，避免超大文件先全量进内存）。"""
     encodings = ["utf-8-sig", "gb18030", "gbk", "gb2312"]
@@ -56,13 +66,19 @@ def _read_csv_content(content: bytes) -> pd.DataFrame:
             text = content.decode(enc, errors="strict")
             header = text.partition("\n")[0]
             sep = "\t" if "\t" in header and "," not in header else ","
+            first = next((r for r in csv.reader(StringIO(text), delimiter=sep) if r), [])
+            _validate_header(first)
             columns = pd.read_csv(StringIO(text), sep=sep, nrows=0).columns
-            if len(columns) > _MAX_COLS:
+            # Exclude only the reserved provenance field when checking data width.
+            field_count = len(columns) - int(dataset.CSV_TIME_BASIS in columns)
+            if field_count > _MAX_COLS:
                 raise ValueError("文件列数超过 200，请裁剪后上传。")
-            limit = min(_MAX_ROWS, _MAX_CELLS // max(1, len(columns)))
-            candidate = pd.read_csv(
-                StringIO(text), sep=sep, nrows=limit + 1, dtype=station_dtypes(columns),
-            )
+            limit = min(_MAX_ROWS, _MAX_CELLS // max(1, field_count))
+            # HHMM values such as 0015 must not become 15 (15:00).
+            dtypes = station_dtypes(columns)
+            dtypes.update({c: "string" for c in columns if dataset.canonical_name(c) == "timestamp"})
+            candidate = pd.read_csv(StringIO(text), sep=sep, nrows=limit + 1, dtype=dtypes)
+            dataset.recover_time_basis(candidate)
             _check_shape(candidate)
             if len(candidate.columns) >= 1:
                 df = candidate
@@ -84,6 +100,7 @@ def read_excel_content(data):
         rows, cols = max(0, (sheet.max_row or 1) - 1), sheet.max_column or 0
         if rows > _MAX_ROWS or cols > _MAX_COLS or rows * cols > _MAX_CELLS:
             raise ValueError("Excel 表格范围过大，请删除多余行列后上传。")
+        _validate_header(next(sheet.iter_rows(max_row=1, values_only=True), ()))
     finally:
         book.close()
     columns = pd.read_excel(BytesIO(data), engine="openpyxl", nrows=0).columns
@@ -167,29 +184,62 @@ def _safe_source_name(name, limit=80) -> str:
     return s[:limit] or "未命名"
 
 
-def merge_manual_rows(df, manual_df):
-    """把手动录入并入现有数据集，按时间与站点去重，可重复调用。
+def plan_manual_merge(df, manual_df):
+    """Build the proposed frame and counts together, without changing the input."""
+    incoming = dataset.canonicalize(manual_df)
+    before = 0 if df is None else len(df)
+    joined = (pd.concat([dataset.canonicalize(df), incoming], ignore_index=True)
+              if before else incoming)
+    keys = ["timestamp"]
+    valid = pd.to_datetime(joined.timestamp, errors="coerce").notna()
+    if "station_id" in joined:
+        valid &= joined.station_id.notna()
+        keys.append("station_id")
 
-    修复：旧流程每次渲染导入向导都把 session_state 里的全部手动记录重新
-    concat 进 df，用户返回上一步再前进就会得到重复行。这里以
-    (timestamp, station_id) 为键保留最新一条，重复调用结果不变。
-    """
+    # An unrelated addition must not collapse existing duplicates or missing keys.
+    new = joined.index >= before
+    upper = pressure_level_mask(joined)
+    if (upper & new).any():
+        raise ValueError("手动录入用于地面观测，站号不能使用气压层标识。请填写地面站号。")
+    valid &= ~upper
+    repeated = valid & new & joined.duplicated(keys, keep="last")
+    if repeated.any():
+        # Two drafts for the same key may update different fields.
+        additions = joined.loc[valid & new]
+        updates = additions.groupby(keys, sort=False).ffill()
+        joined.loc[updates.index, updates.columns] = updates
+    targets = joined.loc[valid & ~new, keys].reset_index(names="old")
+    updates = joined.loc[valid & new & ~repeated, keys].reset_index(names="new")
+    matches = targets.merge(updates, how="inner", on=keys)
+    if matches["new"].duplicated().any():
+        raise ValueError("当前数据有多条相同站点和时刻的记录，请核对后再更新。")
+
+    replaced = 0
+    if not matches.empty:
+        old = joined.loc[matches["old"]]
+        change = joined.loc[matches["new"]].set_axis(old.index)
+        # Sparse manual input edits only the fields the user actually supplied.
+        changed = change.notna() & ~change.eq(old).fillna(False)
+        replaced = int(changed.any(axis=1).sum())
+        if replaced and dataset.time_note(df):
+            raise ValueError("当前数据含系统生成的时间，无法确认同一时刻。请先核对真实时间，或取消追加。")
+        joined.loc[old.index] = change.where(changed, old)
+    removed = repeated | joined.index.isin(matches["new"])
+    merged = joined.loc[~removed].sort_values("timestamp", kind="stable", ignore_index=True)
+    dataset.inherit_time_basis(merged, df)
+    return merged, dict(before=before, submitted=len(incoming), added=len(merged) - before,
+                        replaced=replaced, unchanged=before - replaced,
+                        duplicates=int(repeated.sum()), after=len(merged))
+
+
+def merge_manual_rows(df, manual_df):
+    """Keep the legacy whole-row comparison when neither source supplies a timestamp."""
     if manual_df is None or manual_df.empty:
         return df
-    from modules.dataset import canonicalize
-    if df is None or df.empty:
-        merged = canonicalize(manual_df)
-    else:
-        merged = pd.concat([canonicalize(df), canonicalize(manual_df)], ignore_index=True)
-    if "timestamp" in merged.columns:
-        subset = ["timestamp"]
-        if "station_id" in merged.columns:
-            subset.append("station_id")
-        merged = merged.drop_duplicates(subset=subset, keep="last")
-        merged = merged.sort_values("timestamp")
-    else:
-        merged = merged.drop_duplicates(keep="last")
-    return merged.reset_index(drop=True)
+    if "timestamp" not in manual_df and (df is None or "timestamp" not in df):
+        data = pd.concat([df, manual_df], ignore_index=True)
+        return dataset.canonicalize(data).drop_duplicates(keep="last", ignore_index=True)
+    return plan_manual_merge(df, manual_df)[0]
 
 
 def weather_frame(data, lat, lon):
@@ -207,7 +257,6 @@ def weather_frame(data, lat, lon):
         "cloud_cover": hourly["cloud_cover"],
         "precipitation": hourly["precipitation"],
         "weather_code": hourly["weather_code"],
-        "visibility": [None] * len(hourly["time"]),
     })
 
     # 接入边界使用响应单位校验，兼容历史缓存中的 km/h。

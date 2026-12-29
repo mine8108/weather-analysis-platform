@@ -507,9 +507,10 @@ with st.sidebar:
                             _adopt_dataset(_ldf, source=_lname)
                             st.rerun()
                 with _dc2:
-                    if st.button("🗑", key=f"del_{_d['id']}"):
-                        delete_dataset(_d["id"])
-                        st.rerun()
+                    if st.button("🗑", key=f"del_{_d['id']}_{_d['revision']}"):
+                        if delete_dataset(_d["id"], expected_revision=_d["revision"]):
+                            st.rerun()
+                        st.warning("未删除。请刷新并核对最新版本后重试。")
         st.divider()
 
     # 用户使用手册入口（手册页在登录门禁之后、Tab 导航之前拦截渲染）

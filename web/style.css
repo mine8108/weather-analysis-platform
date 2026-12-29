@@ -129,6 +129,16 @@ th{background:var(--soft)}.table-wrap{overflow:auto;max-height:550px}
 .article :is(h3,h4,p,ul,ol,pre){margin-block:1em}
 .article pre{padding:12px;overflow:auto;background:var(--soft)}
 .article :is(td,th){white-space:normal;min-width:100px}
+.manual-view .article{overflow-wrap:anywhere}
+.manual-view .article :is(ul,ol){padding-inline-start:1.6em}
+.manual-view .article li+li{margin-top:.45em}
+.manual-view .article :is(td,th){min-width:0;vertical-align:top}
+.manual-view .article table{width:100%}
+.manual-view a{text-decoration:underline;text-underline-offset:.18em}
+.manual-shortcuts{display:flex;flex-wrap:wrap;gap:0 1.5em}
+.manual-shortcuts a{display:inline-flex;align-items:center;min-height:44px}
+.manual-view select{min-width:0}
+.manual-view label{min-width:0;max-width:100%}
 .cloud-row{justify-content:space-between;border-top:1px solid var(--line);padding-top:12px}
 .cloud-row strong{flex:1;min-width:135px}
 progress{width:100%;accent-color:var(--accent)}
@@ -162,6 +172,7 @@ progress{width:100%;accent-color:var(--accent)}
   .bar{gap:5px}
   .controls{gap:0}
   .panel{padding:14px}
+  .manual-view .article :is(td,th){padding:8px 5px;min-width:4em;line-height:1.65}
   #content .view>header p,#content .view>.row:first-child p{font-size:13px}
 }
 @media(max-width:465px){

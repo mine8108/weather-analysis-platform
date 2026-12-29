@@ -168,7 +168,7 @@ def _aqi_batch(lats: tuple, lons: tuple, refresh_token="") -> list:
 
 
 def fetch_wall_aqi(cities: list[dict], *, identity_keys=False) -> dict:
-    """{城市中文名: {aqi, level, color, primary}}，按 HJ 633-2012 国标换算。
+    """{城市中文名: {aqi, level, color, primary}}，按 config.AQI_STANDARD_LABEL 逐时估算。
 
     CO 浓度 Open-Meteo 返回 μg/m³，国标限值表用 mg/m³，必须 ÷1000
     （与 nwp_forecast.fetch_air_quality 同款处理）。失败降级会话缓存。

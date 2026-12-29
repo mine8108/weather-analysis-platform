@@ -25,6 +25,7 @@ def _user_id() -> str | None:
 # 数据库函数只返回短错误码，文案留在应用层，便于测试与统一措辞。
 # ============================================================
 _SAVE_ERROR_TEXT = {
+    "版本冲突": "云端版本已变更或未指定，未覆盖。请另存当前数据，再重新打开云端版本。",
     "配额不足": (
         "❌ 存储配额不足，本次保存被拒绝。"
         "请删除部分数据集或联系管理员提升配额。"
@@ -42,7 +43,8 @@ def save_error_message(error: str) -> str:
     return _SAVE_ERROR_TEXT.get(code, "保存失败：%s" % code)
 
 
-def save_dataset(df: pd.DataFrame, name: str, dataset_id: str | None = None) -> bool:
+def save_dataset(df: pd.DataFrame, name: str, dataset_id: str | None = None, *,
+                 expected_revision: int | None = None) -> bool:
     """保存/更新一个数据集。df 序列化为带 schema 版本的 CSV 文本。
 
     安全修复（P-12）：写入改经数据库函数 save_dataset（SECURITY DEFINER），
@@ -51,6 +53,9 @@ def save_dataset(df: pd.DataFrame, name: str, dataset_id: str | None = None) -> 
     """
     uid = _user_id()
     if uid is None or df is None or df.empty:
+        return False
+    if dataset_id is not None and (type(expected_revision) is not int or expected_revision < 1):
+        st.error(save_error_message("版本冲突"))
         return False
     sb = get_supabase()
     if sb is None:
@@ -63,7 +68,8 @@ def save_dataset(df: pd.DataFrame, name: str, dataset_id: str | None = None) -> 
     try:
         res = sb.rpc(
             "save_dataset",
-            {"p_dataset_id": dataset_id, "p_name": name, "p_csv": csv_text},
+            {"p_dataset_id": dataset_id, "p_name": name, "p_csv": csv_text,
+             "p_expected_revision": expected_revision if dataset_id is not None else None},
         ).execute()
         data = res.data if hasattr(res, "data") else res
         if isinstance(data, dict) and data.get("ok"):
@@ -120,7 +126,7 @@ def list_datasets_result(uid: str):
     try:
         res = (
             sb.table("datasets")
-            .select("id,name,created_at,updated_at")
+            .select("id,name,created_at,updated_at,revision")
             .eq("user_id", uid)
             .order("updated_at", desc=True)
             .execute()
@@ -160,7 +166,7 @@ def load_dataset_result(dataset_id: str):
     try:
         res = (
             sb.table("datasets")
-            .select("csv_text,name")
+            .select("csv_text,name,revision")
             .eq("id", dataset_id)
             .eq("user_id", uid)
             .execute()
@@ -169,7 +175,10 @@ def load_dataset_result(dataset_id: str):
             return None, None
         row = res.data[0]
         from modules import dataset as dataset_contract
-        return dataset_contract.from_text(row["csv_text"], source=row["name"]), None
+        loaded = dataset_contract.from_text(row["csv_text"], source=row["name"])
+        if "revision" in row:
+            loaded.df.attrs["cloud_revision"] = row["revision"]
+        return loaded, None
     except Exception as e:
         _LOG.warning("载入数据集失败 dataset_id=%s", dataset_id, exc_info=True)
         if is_session_error(e):
@@ -204,7 +213,10 @@ def load_latest_dataset():
     return None, None
 
 
-def delete_dataset(dataset_id: str) -> bool:
+def delete_dataset(dataset_id: str, *, expected_revision: int) -> bool:
+    """Only delete the exact version the user saw in the dataset list."""
+    if type(expected_revision) is not int or expected_revision < 1:
+        return False
     uid = _user_id()
     if uid is None:
         return False
@@ -212,11 +224,10 @@ def delete_dataset(dataset_id: str) -> bool:
     if sb is None:
         return False
     try:
-        sb.table("datasets").delete().eq("id", dataset_id).eq(
-            "user_id", uid
-        ).execute()
+        result = (sb.table("datasets").delete().eq("id", dataset_id).eq("user_id", uid)
+                  .eq("revision", expected_revision).select("id").execute())
         invalidate_dataset_cache(uid)
-        return True
+        return bool(result.data)
     except Exception as exc:
         _LOG.warning("删除数据集失败 dataset_id=%s", dataset_id, exc_info=True)
         if is_session_error(exc):
@@ -256,16 +267,16 @@ def get_vision_quota():
     return _vision_rpc("get_vision_quota")
 
 
-def begin_vision_call():
-    """原子占用一次读图次数及剩余 token 预算。
+def begin_vision_call(min_tokens):
+    """最低预算可用时，原子占用一次读图次数及剩余 token 预算。
 
     返回的 dict 里 ``allowed`` 为 False 表示今日配额已用完（正常拒绝），
     整个函数返回 None 才表示配额服务不可用。
     """
     from auth import get_supabase_admin
-    if get_supabase_admin() is None:
+    if type(min_tokens) is not int or min_tokens <= 0 or get_supabase_admin() is None:
         return None  # 无可信结算服务时不启动付费调用
-    return _vision_rpc("begin_vision_call")
+    return _vision_rpc("begin_vision_call", {"p_min_tokens": min_tokens})
 
 
 def record_vision_usage(usage, call_id=None):
@@ -281,13 +292,16 @@ def record_vision_usage(usage, call_id=None):
         return None
     usage = usage or {}
     try:
-        res = client.rpc("settle_vision_call", {
+        params = {
             "p_call_id": str(call_id),
             "p_prompt": int(usage.get("prompt") or 0),
             "p_completion": int(usage.get("completion") or 0),
             "p_reasoning": int(usage.get("reasoning") or 0),
             "p_total": int(usage.get("total") or 0) if usage else None,
-        }).execute()
+        }
+        if usage.get("_not_submitted") is True:
+            params["p_not_submitted"] = True
+        res = client.rpc("settle_vision_call", params).execute()
         data = res.data
         if isinstance(data, list):
             data = data[0] if data else None

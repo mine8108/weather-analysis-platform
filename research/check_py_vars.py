@@ -118,8 +118,12 @@ def main() -> int:
     html = (ROOT / "web/index.html").read_text(encoding="utf-8")
     web_sheets = {ROOT / name for name in re.findall(
         r"""<link\b[^>]*\brel=["']stylesheet["'][^>]*\bhref=["']/?(web/[\w.-]+\.css)["']""", html)}
+    # The inert template declares per-view sheets. They can read the shell
+    # variables, but the shell and other views cannot rely on their presence.
+    lazy_sheets = {ROOT / name for name in re.findall(
+        r"""<link\b[^>]*\bhref=["']/?(web/[\w.-]+\.css)["'][^>]*\bdata-module=""", html)}
     web_root = set()
-    for sheet in web_sheets:
+    for sheet in web_sheets - lazy_sheets:
         css = re.sub(r"/\*.*?\*/", "", sheet.read_text(encoding="utf-8"), flags=re.S)
         for block in re.findall(r":root\s*\{([^{}]*)\}", css):
             web_root.update(re.findall(r"--([\w-]+)\s*:", block))
@@ -129,7 +133,7 @@ def main() -> int:
         text = path.read_text(encoding="utf-8", errors="ignore")
         local_defined = {m.group(1) for m in
                          re.finditer(r"--([A-Za-z0-9_-]+)\s*:", text)}
-        shared = web_root if path in web_sheets else defined
+        shared = web_root if path in web_sheets else (set() if ROOT / "web" in path.parents else defined)
         for match in re.finditer(r"var\(--([a-z0-9-]+)\)", text):
             checked += 1
             if match.group(1) not in shared and match.group(1) not in local_defined:

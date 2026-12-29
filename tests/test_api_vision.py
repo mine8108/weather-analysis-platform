@@ -32,9 +32,13 @@ def sandbox(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "mock-only-astra")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://invalid.example/v1")
     monkeypatch.setattr(vision, "secret", lambda name, default: default)
+    # Query and reservation are distinct RPCs, with different response shapes.
+    quota = Mock()
+    quota.execute.return_value.data = {"ok": True, "tokens_remaining": 80000, "calls_remaining": 10}
     session.client.rpc.return_value.execute.return_value.data = {
         "ok": True, "allowed": True, "call_id": "call-test", "reserved_tokens": 80000,
     }
+    session.client.rpc.side_effect = lambda name, params: quota if name == "get_vision_quota" else session.client.rpc.return_value
     session.admin.rpc.return_value.execute.return_value.data = {"ok": True}
 
     async def serve(scope, receive, send):
@@ -126,6 +130,20 @@ def test_invalid_files_and_missing_reservation_prevent_paid_call(sandbox, monkey
     session.admin.rpc.assert_not_called()
 
 
+def test_disguised_tiff_upload_does_not_replace_selection(sandbox):
+    """Unsupported image data never reaches the selected image set."""
+    session, request = sandbox
+    good = request("vision/upload", files={"images": ("chart.png", png("white"))})
+    assert good.status_code == 200
+    before = session.state["vision_key"]
+    buf = io.BytesIO()
+    Image.new("RGB", (330, 220), "white").save(buf, "TIFF")
+    response = request("vision/upload", files={"images": ("disguised.png", buf.getvalue(), "image/png")})
+    assert response.status_code == 400
+    assert session.state["vision_key"] == before
+    assert len(session.state["vision_images"]) == 1
+
+
 def test_too_small_reservation_releases_known_zero_without_model_request(sandbox, monkeypatch):
     session, request = sandbox
     post = Mock()
@@ -134,6 +152,59 @@ def test_too_small_reservation_releases_known_zero_without_model_request(sandbox
     upload = request("vision/upload", files={"images": ("test.png", png("white"))}).json()
     result = request("vision/generate", json={"profile": "astra", "key": upload["key"]}).json()
     assert "未请求模型" in result["notice"]
+    assert session.admin.rpc.call_args.args[1]["p_total"] == 0
+    assert session.admin.rpc.call_args.args[1]["p_not_submitted"] is True
+    assert result["attempts"] == result["cooldown"] == 0 and result["key"] == upload["key"]
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("profile", ["deepseek", "astra"])
+def test_quota_preview_and_atomic_recheck_before_counting_attempts(sandbox, monkeypatch, profile):
+    session, request = sandbox
+    post = Mock()
+    monkeypatch.setattr(vision.service.requests, "post", post)
+    draft = request("vision/upload", files={"images": ("高空图.png", png("white"))}).json()
+    note = "  请核对气压场 🌧  "
+    body = {"profile": profile, "key": draft["key"], "note": note}
+    expected = draft["minimumBudget"][profile] + draft["notePrefixBytes"] + len(note.strip().encode())
+    images = session.state["vision_images"]
+    assert expected == vision.service.minimum_budget(images, profile, vision.service.build_prompt(images, note))
+    quota = session.client.rpc("get_vision_quota", {}).execute.return_value.data
+    session.client.rpc.reset_mock()
+    for amount in (100, expected - 1):
+        quota["tokens_remaining"] = amount
+        response = request("vision/generate", json=body)
+        assert response.status_code == 429 and "不扣次数" in response.text
+    assert [c.args[0] for c in session.client.rpc.call_args_list] == ["get_vision_quota"] * 2
+    quota["tokens_remaining"] = expected
+    # Another tab spends tokens between the display query and the row lock.
+    session.client.rpc.return_value.execute.return_value.data = {
+        "ok": True, "allowed": False, "reason": "insufficient_budget", "message": "余额已变化"}
+    assert request("vision/generate", json=body).status_code == 429
+    assert session.client.rpc.call_args.args == ("begin_vision_call", {"p_min_tokens": expected})
+    assert session.state["vision_key"] == draft["key"]
+    assert "vision_last" not in session.state and "vision_attempts" not in session.state
+    session.admin.rpc.assert_not_called()
+    post.assert_not_called()
+
+
+def test_astra_journal_failure_before_post_does_not_charge_and_retries_only_settlement(sandbox, monkeypatch):
+    session, request = sandbox
+    store = vision.service.JobStore()
+    post = Mock()
+    monkeypatch.setattr(vision.service.requests, "post", post)
+    draft = request("vision/upload", files={"images": ("test.png", png("white"))}).json()
+    # File in place of the journal directory, no provider submission possible.
+    store.root = store.root / "not-a-directory"
+    store.root.write_text("offline")
+    session.admin.rpc.return_value.execute.return_value.data = None
+    response = request("vision/generate", json={"profile": "astra", "key": draft["key"]}).json()
+    assert response["pending"]["status"] == "settling"
+    assert response["cooldown"] == response["attempts"] == 0
+    assert session.admin.rpc.call_args.args[1]["p_not_submitted"] is True
+    session.admin.rpc.return_value.execute.return_value.data = {"ok": True}
+    status = request("vision/poll", json={}).json()
+    assert status["pending"] is None and "未请求模型" in status["notice"]
     assert session.admin.rpc.call_args.args[1]["p_total"] == 0
     post.assert_not_called()
 
@@ -222,3 +293,142 @@ def test_background_poll_never_resubmits_or_releases_unknown_usage(sandbox, monk
     request("vision/poll", json={})
     assert post.call_count == get.call_count == session.admin.rpc.call_count == 1
     assert session.admin.rpc.call_args.args[1]["p_total"] is None
+
+
+def _start_queued(sandbox, monkeypatch):
+    session, request = sandbox
+    payload = {"id": "resp_original", "status": "queued", "usage": {"input_tokens": 110, "output_tokens": 0}}
+    response = Mock(status_code=200, json=lambda: payload, headers={}, content=json.dumps(payload).encode())
+    post, get = Mock(return_value=response), Mock(return_value=response)
+    monkeypatch.setattr(vision.service.requests, "post", post)
+    monkeypatch.setattr(vision.service.requests, "get", get)
+    draft = request("vision/upload", files={"images": ("test.png", png("black"))}).json()
+    result = request("vision/generate", json={"key": draft["key"], "profile": "astra"}).json()
+    assert result["pending"]["automatic"] and not result["pending"]["canStop"]
+    assert result["attempts"] == 1 and result["pending"]["id"] is None
+    return post, get, result
+
+
+@pytest.mark.parametrize("failure", ["404", "timeout", "config"])
+def test_persistent_failure_requires_confirmation_and_never_reposts(sandbox, monkeypatch, failure):
+    session, request = sandbox
+    post, get, result = _start_queued(sandbox, monkeypatch)
+    if failure == "404":
+        get.return_value = Mock(status_code=404, content=b"do-not-leak")
+    elif failure == "timeout":
+        get.side_effect = TimeoutError("do-not-leak")
+    else:
+        monkeypatch.delenv("OPENAI_API_KEY")
+    confirmed = {"ack": "call-test", "confirmStop": True}
+    assert request("vision/poll", json=confirmed).status_code == 409
+    for _ in range(2):
+        task = request("vision/poll", json={}).json()["pending"]
+        assert task["automatic"] and task["retry"] and not task["canStop"]
+    response = request("vision/poll", json={})
+    assert "do-not-leak" not in response.text and "resp_original" not in response.text
+    pending = response.json()["pending"]
+    assert not pending["automatic"] and pending["canStop"] and pending["id"] == confirmed["ack"]
+    # Changing the model and a page refresh do not create another job.
+    assert request("vision/generate", json={"profile": "deepseek", "key": result["key"]}).status_code == 409
+    assert request("vision/status", json={}).json()["pending"] == pending
+    assert request("vision/poll", json={"ack": "call-test"}).status_code == 400
+    assert request("vision/poll", json={**confirmed, "ack": "other-call"}).status_code == 409
+    session.admin.rpc.assert_not_called()
+    before = get.call_count
+    status = request("vision/poll", json=confirmed).json()
+    assert not status["pending"] and "结束本地追踪" in status["notice"] and "仍在运行" in status["notice"]
+    assert status["attempts"] == 1 and status["cooldown"] > 0
+    assert session.admin.rpc.call_args.args[1]["p_total"] is None
+    assert "p_not_submitted" not in session.admin.rpc.call_args.args[1]
+    assert not vision.service.JobStore().waiting(session.uid)
+    assert request("vision/poll", json=confirmed).status_code == 409
+    assert request("vision/poll", json={}).json()["pending"] is None
+    assert post.call_count == session.admin.rpc.call_count == 1 and get.call_count == before
+
+
+def test_expired_running_job_can_still_finish_and_use_actual_receipt(sandbox, monkeypatch):
+    session, request = sandbox
+    post, get, _ = _start_queued(sandbox, monkeypatch)
+    store = vision.service.JobStore()
+    job = store.waiting(session.uid)[0]
+    job["created_at"] -= 86400
+    store.save(session.uid, job)
+    entry = request("vision/status", json={}).json()["pending"]
+    assert entry["canStop"] and not entry["automatic"]
+    done = {"id": job["response_id"], "status": "completed", "usage": {"input_tokens": 20, "output_tokens": 10},
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "重新取回的正文"}]}]}
+    get.return_value = Mock(status_code=200, content=json.dumps(done).encode(), json=lambda: done)
+    result = request("vision/poll", json={}).json()
+    assert result["pending"] is None and result["result"]["model"]["raw_response"] == "重新取回的正文"
+    assert session.admin.rpc.call_args.args[1]["p_total"] == 30
+    assert request("vision/poll", json={"ack": entry["id"], "confirmStop": True}).status_code == 409
+    assert session.admin.rpc.call_count == post.call_count == get.call_count == 1
+
+
+def test_no_response_id_requires_explicit_confirmation_and_conservative_settlement(sandbox, monkeypatch):
+    session, request = sandbox
+    post, get = Mock(side_effect=TimeoutError("not disclosed")), Mock()
+    monkeypatch.setattr(vision.service.requests, "post", post)
+    monkeypatch.setattr(vision.service.requests, "get", get)
+    draft = request("vision/upload", files={"images": ("test.png", png("white"))}).json()
+    task = request("vision/generate", json={"key": draft["key"], "profile": "astra"}).json()["pending"]
+    assert task["status"] == "unknown" and task["canStop"] and not task["automatic"]
+    assert request("vision/poll", json={"ack": task["id"]}).status_code == 400
+    session.admin.rpc.assert_not_called()
+    result = request("vision/poll", json={"ack": task["id"], "confirmStop": True}).json()
+    assert result["pending"] is None and result["attempts"] == 1
+    assert session.admin.rpc.call_args.args[1]["p_total"] is None
+    assert session.admin.rpc.call_count == post.call_count == 1 and not get.called
+
+
+def test_expired_job_stop_survives_state_reset_and_settles_original_day(sandbox, monkeypatch):
+    session, request = sandbox
+    post, get, _ = _start_queued(sandbox, monkeypatch)
+    store = vision.service.JobStore()
+    job = store.waiting(session.uid)[0]
+    job["created_at"] -= vision.service.WAIT_SECONDS + 1
+    store.save(session.uid, job)
+    pending = request("vision/status", json={}).json()["pending"]
+    session.admin.rpc.return_value.execute.return_value.data = None
+    state = request("vision/poll", json={"ack": pending["id"], "confirmStop": True}).json()
+    assert state["pending"]["status"] == "settling"
+    saved = store.waiting(session.uid)[0]
+    assert saved["status"] == "tracking_ended" and saved["acknowledged"] and not saved["settled"]
+    session.state.clear()
+    assert request("vision/status", json={}).json()["pending"]["status"] == "settling"
+    session.admin.rpc.return_value.execute.return_value.data = {"ok": True}
+    assert request("vision/poll", json={}).json()["pending"] is None
+    assert not store.waiting(session.uid)
+    assert all(c.args[1]["p_call_id"] == job["call_id"] and c.args[1]["p_total"] is None
+               for c in session.admin.rpc.call_args_list)
+    assert post.call_count == 1 and not get.called
+
+
+def test_word_keeps_tall_and_wide_image_bytes_and_caption_inside_body(sandbox, monkeypatch):
+    from docx import Document
+    from docx.shared import Cm
+    session, request = sandbox
+    monkeypatch.setattr(vision.transport, "call_vision_llm", Mock(return_value="本地样例"))
+    sizes = [(400, 1200), (1200, 400), (220, 1600)]
+    originals = []
+    for width, height in sizes:
+        buf = io.BytesIO()
+        Image.new("RGB", (width, height), "white").save(buf, "PNG")
+        originals.append(buf.getvalue())
+    draft = request("vision/upload", files=[("images", (f"chart-{i}.png", data))
+                                           for i, data in enumerate(originals)]).json()
+    result = request("vision/generate", json={"profile": "deepseek", "key": draft["key"]}).json()
+    response = request("vision/export", json={"format": "docx", "id": result["result"]["id"]})
+    doc = Document(io.BytesIO(response.content))
+    section = doc.sections[0]
+    area_width = section.page_width - section.left_margin - section.right_margin
+    area_height = section.page_height - section.top_margin - section.bottom_margin
+    assert len(doc.inline_shapes) == len(sizes)
+    for i, (shape, (width, height)) in enumerate(zip(doc.inline_shapes, sizes)):
+        assert shape.width <= min(Cm(15), area_width) and shape.height + Cm(2.5) <= area_height
+        assert shape.width / shape.height == pytest.approx(width / height, abs=1e-6)
+        cap = next(j for j, p in enumerate(doc.paragraphs) if p.text == f"chart-{i}.png")
+        assert doc.paragraphs[cap - 1].paragraph_format.keep_with_next
+        assert doc.paragraphs[cap].paragraph_format.keep_together
+    with zipfile.ZipFile(io.BytesIO(response.content)) as z:
+        assert [z.read(f"word/media/image{i}.png") for i in (1, 2, 3)] == originals

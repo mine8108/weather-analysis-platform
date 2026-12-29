@@ -156,7 +156,7 @@ def test_generate_never_calls_provider_without_reservation(monkeypatch, quota):
     import db
     from modules import chart_reader, ai_narrative
     monkeypatch.setattr(chart_reader, "st", SimpleNamespace(session_state={}, error=lambda *a: None))
-    monkeypatch.setattr(db, "begin_vision_call", lambda: quota)
+    monkeypatch.setattr(db, "begin_vision_call", lambda min_tokens: quota)
     def unexpected(*a, **kw):
         raise AssertionError("No provider call without a reservation")
     monkeypatch.setattr(ai_narrative, "call_vision_llm", unexpected)
@@ -172,7 +172,7 @@ def test_generate_bounds_request_and_settles_success_and_failure(monkeypatch, ou
     state, requests_sent, settlements = {}, [], []
     monkeypatch.setattr(chart_reader, "st", SimpleNamespace(session_state=state,
         error=lambda *a: None, caption=lambda *a: None, spinner=lambda *a: nullcontext()))
-    monkeypatch.setattr(db, "begin_vision_call", lambda: {
+    monkeypatch.setattr(db, "begin_vision_call", lambda min_tokens: {
         "allowed": True, "call_id": "test-call", "reserved_tokens": 80000})
     def settle(usage, call_id):
         settlements.append((dict(usage), call_id))

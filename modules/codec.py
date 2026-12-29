@@ -5,6 +5,21 @@
 from datetime import datetime, timezone
 
 
+def observation_end(tokens, kind):
+    """按段标记取实况边界，保留原词组位置供页面核对。"""
+    # YYGGiw、站号、能见度组和风组本身也可能以 222 开头。
+    header = 4 + int(bool(tokens) and tokens[0].upper() in {"AAXX", "BBXX"})
+    for index, text in enumerate(tokens):
+        word = text.upper().rstrip("=")
+        if kind == "METAR":
+            if word in {"TEMPO", "BECMG", "NOSIG", "RMK", "INTER", "PROB30", "PROB40"}:
+                return index
+        elif word in {"222", "333", "444", "555"} or (
+                index >= header and len(word) == 5 and word.startswith("222")):
+            return index
+    return len(tokens)
+
+
 def _report_time(day, hour, minute=0, reference_time=None):
     """报文只含日时分；选择距参考 UTC 时刻最近的合法相邻月份。"""
     reference = reference_time or datetime.now(timezone.utc)
@@ -60,7 +75,9 @@ def decode_synop(report, reference_time=None, *, provenance=None):
     wind_indicator = None
 
     try:
-        tokens = report.strip().split()
+        tokens = report.strip().rstrip("=").upper().split()
+        # 333 段的最高/最低温等组与基本段有相同前缀，缺测时也不能借用。
+        tokens = tokens[:observation_end(tokens, "SYNOP")]
 
         if not tokens:
             return result, ["报文为空"]
@@ -144,7 +161,7 @@ def decode_synop(report, reference_time=None, *, provenance=None):
         # 在报文中搜索温度组 (1sTTT)
         for token_index, token in enumerate(tokens[idx:], start=idx):
             result.set_source(token_index, token)
-            if len(token) == 5 and token[0] == "1":
+            if len(token) == 5 and token[:2] in ("10", "11") and token[2:].isdigit():
                 try:
                     sign = -1 if token[1] == "1" else 1
                     result["temperature"] = int(token[2:]) / 10.0 * sign
@@ -155,7 +172,7 @@ def decode_synop(report, reference_time=None, *, provenance=None):
         # 露点组 (2sTdTdTd)
         for token_index, token in enumerate(tokens[idx:], start=idx):
             result.set_source(token_index, token)
-            if len(token) == 5 and token[0] == "2":
+            if len(token) == 5 and token[:2] in ("20", "21") and token[2:].isdigit():
                 try:
                     sign = -1 if token[1] == "1" else 1
                     result["dewpoint"] = int(token[2:]) / 10.0 * sign
@@ -209,7 +226,8 @@ def decode_metar(report, reference_time=None, *, provenance=None):
     result = _DecodedResult(provenance)
 
     try:
-        tokens = report.strip().split()
+        tokens = report.strip().rstrip("=").upper().split()
+        tokens = tokens[:observation_end(tokens, "METAR")]
 
         if not tokens:
             return result, ["报文为空"]

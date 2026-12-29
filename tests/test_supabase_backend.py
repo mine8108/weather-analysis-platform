@@ -100,6 +100,7 @@ def _healthy_report():
         for name in functions
     }
     return {
+        "schema_version": backend.SCHEMA_VERSION,
         "audit_sequence_exposed": False,
         "rls": {table: True for table in backend.RLS_TABLES},
         "functions": functions,
@@ -111,6 +112,7 @@ def _healthy_report():
 
 def test_selfcheck_passes_on_expected_report():
     assert backend.selfcheck_problems(_healthy_report()) == []
+    assert backend.selfcheck_problems(dict(_healthy_report(), schema_version="2026-12-12"))
 
 
 def test_selfcheck_detects_disabled_rls():
@@ -373,6 +375,8 @@ def test_invite_code_is_128_bit():
 # ============================================================
 def test_schema_defines_cache_rpc_and_updated_at():
     sql = _read("sql/schema.sql")
+    for guide in ("README.md", "docs/独立工作台部署与回退.md", "docs/云端数据集版本迁移与验收.md"):
+        assert f"`{backend.SCHEMA_VERSION}`" in _read(guide), guide
     for needle in (
         "add column if not exists updated_at",
         "gfs_cache_updated_idx",
@@ -383,7 +387,9 @@ def test_schema_defines_cache_rpc_and_updated_at():
         "create or replace function public.security_selfcheck",
         "grant execute on function public.security_selfcheck() to service_role",
         "revoke execute on function public.security_selfcheck() from public, anon, authenticated;",
-        "revoke execute on function public.save_dataset(uuid, text, text) from public, anon;",
+        "drop function if exists public.save_dataset(uuid, text, text);",
+        "revoke execute on function public.save_dataset(uuid, text, text, bigint) from public, anon;",
+        f"values (1, '{backend.SCHEMA_VERSION}')",
         "revoke execute on function public.consume_invite_code(text, uuid) from public, anon, authenticated;",
         "revoke execute on function public.claim_invite_code(text) from public, anon, authenticated;",
         "revoke all on public.datasets, public.profiles, public.invite_codes",

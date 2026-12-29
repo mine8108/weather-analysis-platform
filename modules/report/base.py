@@ -4,7 +4,7 @@
 """
 
 from io import BytesIO
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 import pandas as pd
 
@@ -74,6 +74,17 @@ def _add_page_break(doc):
     doc.add_page_break()
 
 
+def _paginate_rows(table, *, repeat_header=False):
+    """Keep each record together and identify columns on continuation pages."""
+    for index, row in enumerate(table.rows):
+        props = row._tr.get_or_add_trPr()
+        props.append(OxmlElement("w:cantSplit"))
+        if repeat_header and index == 0:
+            props.append(OxmlElement("w:tblHeader"))
+            for cell in row.cells:
+                cell.paragraphs[0].paragraph_format.keep_with_next = True
+
+
 def _build_cover_table(doc, rows, col_widths=(4, 11)):
     """封面信息表：rows=[(label, value), ...]"""
     table = doc.add_table(rows=len(rows), cols=2)
@@ -97,6 +108,7 @@ def _build_cover_table(doc, rows, col_widths=(4, 11)):
         p = cell_r.paragraphs[0]
         run = p.add_run(str(value))
         run.font.size = Pt(11)
+    _paginate_rows(table)
     return table
 
 
@@ -140,16 +152,20 @@ def _add_table(doc, headers, rows, col_widths=None, header_bg=True):
             for i, w in enumerate(col_widths):
                 if i < len(row.cells):
                     row.cells[i].width = Cm(w)
+    _paginate_rows(table, repeat_header=True)
     return table
 
 
 def _build_toc(doc, sections):
     """目录：sections=[(title, page_hint), ...]"""
     doc.add_heading("目录", level=1)
-    for title, _page in sections:
+    for i, (title, _page) in enumerate(sections):
         p = doc.add_paragraph()
+        p.paragraph_format.keep_with_next = i + 1 < len(sections)
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(1)
         run = p.add_run(f"  •  {title}")
-        run.font.size = Pt(12)
+        run.font.size = Pt(11)
 
 
 def _resolve_field(df, field):
@@ -199,10 +215,14 @@ def export_data_csv(df):
     """导出数据为 CSV 字节流（含公式注入清洗）"""
     if df is None or df.empty:
         return None
+    from modules.dataset import CSV_TIME_BASIS, TIME_FLAG
     # 仅清洗字符串类单元格；数值列不受影响，避免破坏数据类型。
     # 注意（pandas 3.0 坑）：默认字符串 dtype 为 str 而非 object，
     # 必须同时判断 object 与 string dtype，否则纯字符串列会漏清洗。
     df_safe = df.copy()
+    if df.attrs.get(TIME_FLAG):
+        flag = df.attrs[TIME_FLAG]
+        df_safe[CSV_TIME_BASIS] = flag if flag in ("sequence", "date") else "mixed"
     for col in df_safe.columns:
         dt = df_safe[col].dtype
         if pd.api.types.is_object_dtype(dt) or pd.api.types.is_string_dtype(dt):
@@ -224,37 +244,48 @@ def _compute_report_title(has_obs, has_fc):
 def _build_cover_meta(df, fc_df, fc_analysis, warnings_list, score, source):
     """构建封面信息表的所有元数据行"""
     rows = []
-    rows.append(("生成时间", datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    now = datetime.now(timezone(timedelta(hours=8)))
+    rows.append(("生成时间", now.strftime("%Y-%m-%d %H:%M:%S 北京时间")))
     if source:
         rows.append(("数据来源", source))
     has_obs = df is not None and not df.empty
     has_fc = fc_df is not None or fc_analysis is not None
     if has_obs:
         ts_col = _resolve_field(df, "timestamp")
-        if ts_col and len(df) > 0:
-            try:
-                rows.append(("观测时段",
-                             f"{df[ts_col].min()} ~ {df[ts_col].max()}"))
-            except Exception:
-                pass
+        from modules.dataset import time_note
+        if time_note(df):
+            rows.append(("观测时间说明", time_note(df)))
+        elif ts_col and len(df) > 0:
+            valid = pd.to_datetime(df[ts_col], errors="coerce").dropna()
+            if not valid.empty:
+                rows.append(("观测时段", f"{valid.min()} ~ {valid.max()}"))
+            if len(valid) < len(df):
+                rows.append(("时间缺失", f"{len(df) - len(valid)} 条记录未计入时段"))
         rows.append(("观测记录数", f"{len(df)} 条"))
         rows.append(("数据质量评分", f"{score}/100"))
         if warnings_list:
-            rows.append(("检出预警事件", f"{len(warnings_list)} 个"))
+            rows.append(("观测期检出事件", f"{len(warnings_list)} 个"))
     if has_fc and fc_df is not None and not fc_df.empty:
         fts_col = _resolve_field(fc_df, "timestamp")
+        if fc_df.attrs.get("requested_at") is not None:
+            from modules.nwp.time_window import beijing_time
+            rows.append(("预报查询时间", beijing_time(fc_df.attrs["requested_at"]).strftime("%Y-%m-%d %H:%M 北京时间")))
         if fts_col and len(fc_df) > 0:
-            try:
-                rows.append(("预报时段",
-                             f"{fc_df[fts_col].min()} ~ {fc_df[fts_col].max()}"))
-            except Exception:
-                pass
+            start, end = fc_df.attrs.get("instant_range") or (fc_df[fts_col].min(), fc_df[fts_col].max())
+            rows.append(("预报时段", f"{start} ~ {end}"))
+        if "precipitation_interval_start" in fc_df:
+            rows.append(("降水时段", "按北京时间自然日统计，次日零点结束的降水归入前一天。"))
+        if "forecast_source" in fc_df:
+            sources = fc_df["forecast_source"].dropna()
+            if len(sources) and str(sources.iloc[0]).strip():
+                rows.append(("预报来源", str(sources.iloc[0])))
         if "latitude" in fc_df.columns and "longitude" in fc_df.columns:
             try:
                 lat = fc_df["latitude"].dropna().iloc[0]
                 lon = fc_df["longitude"].dropna().iloc[0]
                 if pd.notna(lat) and pd.notna(lon):
-                    rows.append(("预报坐标", f"{lat:.4f}°N, {lon:.4f}°E"))
+                    rows.append(("预报坐标", f"{abs(lat):.4f}°{'N' if lat >= 0 else 'S'}, "
+                                         f"{abs(lon):.4f}°{'E' if lon >= 0 else 'W'}"))
             except Exception:
                 pass
     if has_fc and fc_analysis:

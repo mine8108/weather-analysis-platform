@@ -19,6 +19,7 @@ from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse, Response
 
 ROOT = Path(__file__).resolve().parents[1]
+_UNDO_MAX_BYTES = 4 * 1024 * 1024
 
 
 @lru_cache(maxsize=1)
@@ -77,10 +78,16 @@ class Session:
     unlocked_until: float = 0
     revision: int = 0
 
-    def adopt(self, df, source):
+    def adopt(self, df, source, *, remember=True):
         if df is None or df.empty:
             raise HTTPException(400, "数据集为空。")
+        # Imported frames are replaced, never edited in place. Retain at most
+        # one small frame in this session, separate from cloud save targets.
+        self.state.pop("obs_previous", None)
+        if remember and self.df is not None and self.state.get("obs_can_remember", False):
+            self.state["obs_previous"] = (self.df, self.source, self.state.get("obs_method"))
         self.df, self.source = df, str(source or "当前数据")[:200]
+        self.state["obs_can_remember"] = int(df.memory_usage(index=True, deep=True).sum()) <= _UNDO_MAX_BYTES
         self.revision += 1
         for key in ("_warn_fp", "_analysis_result", "report_data", "_report_fp",
                     "dataset_id", "obs_method", "obs_preview", "_filter_date_range", "warnings_list", "quality_score"):
@@ -97,8 +104,13 @@ class Session:
             dates = pd.to_datetime(df["timestamp"], errors="coerce").dropna() if "timestamp" in df else None
             valid = dates is not None and not dates.empty
             dataset = {"source": self.source, "rows": len(df), "columns": list(df.columns),
+                       "canRemember": self.state.get("obs_can_remember", False),
+                       "missingTime": len(df) - len(dates) if dates is not None else 0,
                        "start": dates.min().date() if valid else None,
                        "end": dates.max().date() if valid else None}
+            if "obs_previous" in self.state:
+                previous, source, _ = self.state["obs_previous"]
+                dataset["previous"] = {"source": source, "rows": len(previous)}
         theme = self.state.get("metadata", {}).get("theme")
         return {"user": {"id": self.uid, "email": self.email} if self.uid else None,
                 "dataset": dataset, "revision": self.revision, "offline": self.offline,

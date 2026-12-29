@@ -7,10 +7,10 @@ modules/nwp_forecast.py，本模块只负责：热指数、舒适度、生活指
 import numpy as np
 import pandas as pd
 
-from config import level_label
+from config import WARN_LEVEL_ORDER, level_label
 from modules import warn_rules
-from modules.observations import hourly_totals, station_frames, numeric_series
-from modules.nwp.time_window import beijing_time, beijing_times
+from modules.observations import hourly_totals, numeric_series
+from modules.nwp.time_window import beijing_time, beijing_times, calendar_precipitation, daily_precipitation
 
 
 
@@ -43,7 +43,14 @@ def heat_index(temp_c, rh):
     return hi
 
 
-def _analyze_forecast(fdf):
+def analyze_context(context, *, rain_frame=None):
+    """Use the same calendar totals and forward risks for the page and Word."""
+    if rain_frame is None:
+        rain_frame = calendar_precipitation(context["data"], context.get("future_data"))
+    return _analyze_forecast(context["data"], rain_frame=rain_frame, as_of=context["requested_at"])
+
+
+def _analyze_forecast(fdf, *, rain_frame=None, as_of=None):
     """分析 GFS 预报数据（增强版：6h 滚动 + 趋势置信 + 连续事件 + 昼夜温差）。
 
     返回 dict：
@@ -51,21 +58,40 @@ def _analyze_forecast(fdf):
       precision (新增: 趋势数值详情, 6h断片, 连续事件, 日较差)
     """
     daily = fdf.copy()
-    daily["date"] = fdf["timestamp"].dt.date
-    # 6h 滚动窗口
-    daily["hour6"] = daily["timestamp"].dt.floor("6h")
+    daily["timestamp"] = beijing_times(fdf["timestamp"])
+    daily["date"] = daily["timestamp"].dt.date
+    if rain_frame is None:
+        rain_frame = calendar_precipitation(daily)
+    rain_days = daily_precipitation(rain_frame)
+    dprecip = rain_days.total.where(rain_days.hours.eq(24))
+    one = rain_frame.precipitation
+    three = rain_frame.get("precipitation_3h", pd.Series(float("nan"), index=one.index))
+    rain_hours = int(one.count() + 3 * three.count())
+    total_precip = float(one.sum() + three.sum()) if rain_hours else float("nan")
+    complete = rain_hours == len(rain_frame)
+    six_start = (rain_frame.timestamp - pd.Timedelta(hours=1)).dt.floor("6h")
+    h6_precip = one.groupby(six_start).sum(min_count=6)
 
-    dmax_t = daily.groupby("date")["temperature"].max()
-    dmin_t = daily.groupby("date")["temperature"].min()
-    dprecip = daily.groupby("date")["precipitation"].sum(min_count=1)
-    dmax_ws = daily.groupby("date")["wind_speed"].max()
-    davg_rh = daily.groupby("date")["humidity"].mean()
-    # 昼夜温差
+    dates = rain_days.index
+    by_date = daily.groupby("date")
+    dmax_t = by_date["temperature"].max().reindex(dates)
+    dmin_t = by_date["temperature"].min().reindex(dates)
+    dmax_ws = by_date["wind_speed"].max().reindex(dates)
     diurnal = dmax_t - dmin_t
 
-    # 6h 聚合：温度和降水
-    h6_temp = daily.groupby("hour6")["temperature"].max()
-    h6_precip = daily.groupby("hour6")["precipitation"].sum(min_count=6)
+    # Keep the calendar-day statistics above. Only the part of the forecast
+    # still ahead at query time can justify actions or hazard statements.
+    now = beijing_time(as_of) if as_of is not None else daily.timestamp.min().normalize()
+    remaining = daily.loc[daily.timestamp.ge(now)]
+    upcoming = remaining.groupby("date")
+    future_max = upcoming.temperature.max().reindex(dates)
+    future_min = upcoming.temperature.min().reindex(dates)
+    future_wind = upcoming.wind_speed.max().reindex(dates)
+    davg_rh = upcoming.humidity.mean().reindex(dates)
+    future_range = future_max - future_min
+    full_days_ahead = upcoming.temperature.count().reindex(dates).eq(24)
+    future_rain = rain_frame.loc[rain_frame.timestamp.gt(now)]
+    future_rain_days = daily_precipitation(future_rain).total
 
     ndays = len(dmax_t)
     results = {
@@ -81,17 +107,17 @@ def _analyze_forecast(fdf):
     # ----- 1. 高温预警（含连续事件检测）-----
     # 阈值与等级串统一走 modules/warn_rules，自定义阈值在预报侧同样生效。
     _high = warn_rules.high_temp_levels()
-    hot = dmax_t[dmax_t >= _high["黄色"]]
+    hot = future_max[future_max >= _high["黄色"]]
     # 连续高温检测
     consecutive_hot = 0
     max_consec_hot = 0
     hot_streak_dates = []
-    for d, val in dmax_t.items():
+    for d, val in future_max.items():
         if val >= _high["黄色"]:
             consecutive_hot += 1
             if consecutive_hot > max_consec_hot:
                 max_consec_hot = consecutive_hot
-                hot_streak_dates = list(dmax_t.index)[max(0, dmax_t.index.get_loc(d) - consecutive_hot + 1):dmax_t.index.get_loc(d) + 1]
+                hot_streak_dates = list(dates)[dates.get_loc(d) - consecutive_hot + 1:dates.get_loc(d) + 1]
         else:
             consecutive_hot = 0
     results["precision"]["consecutive_hot"] = max_consec_hot
@@ -107,7 +133,7 @@ def _analyze_forecast(fdf):
         else:
             level, icon_ = "黄色", "[黄]"
         lv_num = level_label(level)
-        hot_detail = f"未来{ndays}天中{len(hot)}天日最高气温≥{_high['黄色']:g}°C，峰值 {peak:.1f} °C（{peak_date}）"
+        hot_detail = f"从查询时刻起，{len(hot)} 天有气温≥{_high['黄色']:g}°C 的时次，峰值 {peak:.1f} °C（{peak_date}）"
         if max_consec_hot >= 3:
             # dmax_t 的索引是 datetime.date，拼进文案前必须先转字符串；
             # 原实现直接 join 日期对象，连续 3 天高温时会抛 TypeError。
@@ -126,7 +152,7 @@ def _analyze_forecast(fdf):
     # 日累计仅用于雨量类别及出行提示；预警颜色在下方按完整小时窗口判定。
     _rain = warn_rules.DAILY_RAIN_LEVELS
     precip_cats = {"大雨(25-50mm)": 0, "暴雨(50-100mm)": 0, "大暴雨(>=100mm)": 0}
-    heavy = dprecip[dprecip >= _rain["大雨"]]
+    heavy = future_rain_days[future_rain_days >= _rain["大雨"]]
     consecutive_rain = 0
     max_consec_rain = 0
     for d, val in dprecip.items():
@@ -146,21 +172,33 @@ def _analyze_forecast(fdf):
             precip_cats["大雨(25-50mm)"] += 1
     # 日量只用于统计。预警使用完整的逐小时 3/6/12h 滚动窗口，允许跨午夜。
     rain_levels = warn_rules.rainstorm_levels()
-    for station, frame in station_frames(fdf):
-        rain = numeric_series(frame, "precipitation")
-        peaks = {h: hourly_totals(rain, h).groupby(lambda ts: ts.date()).max()
-                 for h in (3, 6, 12)}
-        for date in sorted({d for series in peaks.values() for d in series.index}):
-            for color, hours in (("红色", 3), ("橙色", 3), ("黄色", 6), ("蓝色", 12)):
-                value = peaks[hours].get(date, float("nan"))
-                if value >= rain_levels[color]:
-                    prefix = f"站点 {station}：" if station is not None else ""
-                    results["warnings"].append({
-                        "type": "暴雨", "level": color, "level_num": level_label(color),
-                        "detail": f"{prefix}{date} 最大{hours}h降水量 {value:.1f} mm。",
-                        "icon": "[暴]",
-                    })
-                    break
+    rain = numeric_series(rain_frame, "precipitation")
+    totals = {h: hourly_totals(rain, h) for h in (3, 6, 12)}
+    # A window may include earlier hours (an ongoing storm), but a peak that
+    # ended before the request must not create a new warning in a dry period.
+    for date in dates:
+        start = pd.Timestamp(date)
+        end = start + pd.Timedelta(days=1)
+        for color, hours in (("红色", 3), ("橙色", 3), ("黄色", 6), ("蓝色", 12)):
+            sums = totals[hours]
+            valid = sums.loc[(sums.index > max(start, now)) & (sums.index <= end)
+                             & (sums >= rain_levels[color])]
+            if valid.empty:
+                continue
+            remaining_rain = rain.where(rain.index > now, 0).rolling(hours, min_periods=hours).sum()
+            valid = valid.loc[remaining_rain.reindex(valid.index) >= .1]
+            if valid.empty:
+                continue
+            peak = valid.idxmax()
+            begin = peak - pd.Timedelta(hours=hours)
+            note = "（含查询前的时段）" if begin < now else ""
+            results["warnings"].append({
+                "type": "暴雨", "level": color, "level_num": level_label(color),
+                "detail": f"{begin:%Y-%m-%d %H:%M} 至 {peak:%m-%d %H:%M}，"
+                          f"{hours}h降水量 {valid.max():.1f} mm{note}。",
+                "icon": "[暴]",
+            })
+            break
     results["precision"]["precip_cats"] = precip_cats
     # 6h 最大降水片段
     if h6_precip.notna().any():
@@ -168,7 +206,7 @@ def _analyze_forecast(fdf):
 
     # ----- 3. 大风预警 -----
     _gale = warn_rules.gale_levels()
-    windy = dmax_ws[dmax_ws >= _gale["蓝色"]]
+    windy = future_wind[future_wind >= _gale["蓝色"]]
     for d, val in windy.items():
         if val >= _gale["红色"]:
             lv = "红色"
@@ -197,14 +235,17 @@ def _analyze_forecast(fdf):
         "max_temp": extreme(dmax_t),
         "min_temp": extreme(dmin_t, False),
         "max_daily_precip": extreme(dprecip),
-        "total_precip": float(dprecip.sum(min_count=1)),
+        "total_precip": total_precip,
+        "precipitation_complete": complete,
+        "rain_hours": rain_hours,
+        "rain_expected_hours": len(rain_frame),
         "max_wind": extreme(dmax_ws),
         "ndays": ndays,
     }
     results["precision"]["diurnal"] = {
         "max_range": extreme(diurnal),
         "mean_range": float(diurnal.mean()),
-        "warm_nights": int((dmin_t >= 25).sum()),  # 热带夜
+        "warm_nights": int(((dmin_t >= 25) & by_date.temperature.count().reindex(dates).eq(24)).sum()),
     }
 
     # ----- 5. 趋势（含置信区间 + 波动） -----
@@ -247,9 +288,11 @@ def _analyze_forecast(fdf):
     }
 
     # 降水趋势（含强度分布）
-    precip_days = int((dprecip > 0.1).sum())
+    precip_days = int((dprecip >= 0.1).sum())
     results["trends"]["precip_days"] = precip_days
-    if precip_days == 0:
+    if dprecip.isna().any():
+        results["trends"]["precip"] = "降水日统计不完整"
+    elif precip_days == 0:
         results["trends"]["precip"] = "全程无有效降水"
     elif precip_days <= ndays * 0.3:
         results["trends"]["precip"] = "降水日数较少"
@@ -269,7 +312,7 @@ def _analyze_forecast(fdf):
         hot_rh = davg_rh.loc[[d for d in hot_dates if d in davg_rh.index]]
         if len(hot_rh) > 0 and hot_rh.mean() > 60:
             # 计算 SSD 体感舒适度
-            hot_ws = dmax_ws.loc[[d for d in hot_dates if d in dmax_ws.index]]
+            hot_ws = future_wind.loc[hot_dates]
             ssd_hot = _calc_ssd(hot.max(), hot_rh.mean(), hot_ws.mean() if len(hot_ws) > 0 else 2)
             ssd_note = f"，体感舒适度 SSD={ssd_hot:.1f}（炎热不舒适）" if ssd_hot >= 29 else ""
             results["coupling"].append({
@@ -285,15 +328,23 @@ def _analyze_forecast(fdf):
                 "detail": f"{len(overlap)} 天同时出现大风和强降水，出行风险加剧。",
                 "icon": "[风]",
             })
+    thunder = numeric_series(remaining, "weather_code").isin((95, 96, 99))
+    if thunder.any():
+        first = thunder.index[thunder][0]
+        results["coupling"].append({
+            "type": "雷暴", "severity": "危险",
+            "detail": f"{first:%Y-%m-%d %H:%M} 起有雷暴天气码，雷暴时段避免户外活动。",
+            "icon": "[雷]",
+        })
     # 昼夜温差过大
-    if diurnal.max() >= 15:
+    if future_range.max() >= 15:
         results["coupling"].append({
             "type": "温差过大", "severity": "注意",
-            "detail": f"日较差最大达 {diurnal.max():.1f} °C（{diurnal.idxmax()}），昼夜温差显著，注意适时增减衣物。",
+            "detail": f"查询后同日温差最大达 {future_range.max():.1f} °C（{future_range.idxmax()}），注意适时增减衣物。",
             "icon": "[差]",
         })
     # 热带夜
-    warm_nights = int((dmin_t >= 25).sum())
+    warm_nights = int(((future_min >= 25) & full_days_ahead).sum())
     if warm_nights > 0:
         results["coupling"].append({
             "type": "夜间闷热", "severity": "注意",
@@ -302,20 +353,26 @@ def _analyze_forecast(fdf):
         })
 
     # ----- 7. 总述（更精准） -----
-    parts = ([f"未来{ndays}天气温{t_trend}（{diff_mean:+z.1f} °C，{t_volatility}，标准差 {overall_std:.1f} °C）"]
+    parts = ([f"所选{ndays}个自然日气温{t_trend}（{diff_mean:+z.1f} °C，{t_volatility}，标准差 {overall_std:.1f} °C）"]
              if np.isfinite(diff_mean) and np.isfinite(overall_std)
              else ["有效日数不足，暂不判断日际气温变化"])
-    if fdf["precipitation"].isna().any() or len(fdf) < ndays * 24:
-        parts.append("降水时次不完整，统计仅覆盖有效时次")
+    if not complete:
+        subtotal = f"，小计{total_precip:.1f} mm" if rain_hours else ""
+        parts.append(f"降水时次不完整，有效覆盖{rain_hours}/{len(rain_frame)}小时{subtotal}")
+    elif dprecip.isna().any():
+        parts.append(f"全时段降水累计{total_precip:.1f} mm，跨日三小时量不拆分到各日")
     elif precip_days > 0:
-        parts.append(f"共{precip_days}个降水日，累计{results['extremes']['total_precip']:.1f} mm")
+        parts.append(f"所选自然日共{precip_days}个降水日，累计{total_precip:.1f} mm")
         if max_consec_rain >= 3:
             parts.append(f"最长连续{max_consec_rain}天有降水")
     else:
-        parts.append("全程无明显降水")
+        parts.append("所选自然日无明显降水")
+    results["warnings"].sort(key=lambda item: WARN_LEVEL_ORDER.get(item["level"], 9))
+    if as_of is not None:
+        parts.append(f"风险和行动建议从北京时间 {now:%m-%d %H:%M} 起评估")
     if len(results["warnings"]) > 0:
-        types = set(w["type"] for w in results["warnings"])
-        parts.append(f"触发{'/'.join(types)}预警信号")
+        types = dict.fromkeys(w["type"] for w in results["warnings"])
+        parts.append(f"触发本工具的{'/'.join(types)}阈值")
     else:
         parts.append("有效数据未触发本工具的预警阈值")
     results["summary"] = "。".join(parts) + "。"
@@ -325,32 +382,32 @@ def _analyze_forecast(fdf):
          "agri": results["recommendations"]["agri"]}
 
     if len(hot) > 0:
-        t["travel"].append(f"未来有{len(hot)}天高温（最高 {hot.max():.1f} °C），外出避开 11:00-15:00 时段，备足饮水。")
+        t["travel"].append(f"查询后有{len(hot)}天高温（最高 {hot.max():.1f} °C），避开高温时段外出，备足饮水。")
         t["agri"].append(f"高温天气 ({len(hot)} 天 >={_high['黄色']:g}℃, 连续最多{max_consec_hot}天)：及时灌溉降温；设施大棚覆盖遮阳网；禽畜采取喷淋降温。")
 
     if max_consec_hot >= 5:
         t["travel"].append(f"连续{max_consec_hot}天高温将形成热浪，老人/儿童/慢性病患者避免户外活动。")
         t["agri"].append(f"热浪持续{max_consec_hot}天：增加灌溉频次至每日2-3次；大棚强制通风降温。")
 
-    if len(heavy) > 0:
+    if len(heavy) > 0 or any(w["type"] == "暴雨" for w in results["warnings"]):
         t["travel"].append("强降水日外出备雨具，低洼路段注意内涝；涉水谨慎。")
         t["agri"].append("注意清沟排水；加固大棚基础；鱼塘检查防逃设施。")
 
-    if precip_cats.get("大暴雨(>=100mm)", 0) > 0:
+    if (future_rain_days >= 100).any():
         t["travel"].append("预报有大暴雨：尽量避免出行；远离河道和低洼地区。")
 
     if len(windy) > 0:
         t["travel"].append("大风天气远离广告牌/临时搭建物；高空作业暂停。")
         t["agri"].append("加固设施农业骨架；收起晾晒物；检查禽畜舍牢固性。")
 
-    if precip_days == 0 and len(hot) > 0 and fdf["precipitation"].notna().all():
+    if precip_days == 0 and len(hot) > 0 and complete and total_precip < 0.1:
         t["agri"].append("高温少雨天气：增加灌溉频次，严防干旱；旱地作物覆盖保墒。")
 
     if warm_nights > 0:
         t["travel"].append(f"{warm_nights}天热带夜(夜间>=25C)：睡前通风，空调温度不宜过低。")
 
-    if diurnal.max() >= 15:
-        t["travel"].append(f"昼夜温差大（{diurnal.max():.1f} °C），早晚凉午间热，建议叠穿方便增减。")
+    if future_range.max() >= 15:
+        t["travel"].append(f"同日温差大（{future_range.max():.1f} °C），建议叠穿方便增减。")
 
     if len(results["coupling"]) > 0:
         for c in results["coupling"]:
@@ -396,12 +453,13 @@ def _get_now_row(fdf, as_of=None):
     return None
 
 
-def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None):
+def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None, rainfall=None, longitude=None):
     """计算生活指标，返回 dict。
 
     纯计算：实时观测由调用方通过 ``current`` 传入（可为 None），本函数
     不读 session_state、不发网络请求。fdf 是调用方选好的未来逐小时窗口，
-    complete 表示时间轴是否包含完整 72 个预报时次。
+    complete 表示时间轴是否包含完整 72 个预报时次。rainfall 单独接收查询时刻后的
+    72 个小时降水区间，避免整点查询时重复计入已结束的前一小时。
     """
     if fdf is None or fdf.empty:
         return {}
@@ -425,6 +483,10 @@ def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None):
         return {}
     app_temp = finite("apparent_temperature", temp)
     precip = finite("precipitation", 0.0)
+    if rainfall is not None and (current is None or current.get("fallback")):
+        # A fallback forecast row's rain belongs to the hour just ended.
+        # Its eligible intervals are already counted in the forward series.
+        precip = 0.0
     precip_prob = finite("precipitation_probability", 0.0)
     wcode = finite("weather_code", float("nan"))
 
@@ -436,10 +498,13 @@ def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None):
     for name in ("temperature", "precipitation", "humidity", "wind_speed"):
         source = h72[name] if name in h72 else pd.Series(np.nan, index=h72.index)
         fields[name] = pd.to_numeric(source, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    if rainfall is not None:
+        fields["precipitation"] = pd.to_numeric(rainfall, errors="coerce").replace([np.inf, -np.inf], np.nan)
     fields["precipitation"] = fields["precipitation"].where(fields["precipitation"] >= 0)
     fields["humidity"] = fields["humidity"].where(fields["humidity"].between(0, 100))
     fields["wind_speed"] = fields["wind_speed"].where(fields["wind_speed"] >= 0)
-    field_complete = {name: bool(complete and values.notna().all()) for name, values in fields.items()}
+    field_complete = {name: bool(complete and len(values) == 72 and values.notna().all())
+                      for name, values in fields.items()}
     avg_temp_72 = float(fields["temperature"].mean()) if fields["temperature"].notna().any() else 0.0
     total_precip_72 = float(fields["precipitation"].sum()) if fields["precipitation"].notna().any() else 0.0
     avg_humid_72 = float(fields["humidity"].mean()) if fields["humidity"].notna().any() else 0.0
@@ -466,10 +531,11 @@ def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None):
 
     # 2. 带伞建议
     rain_codes = set(range(50, 70)) | set(range(80, 87)) | set(range(95, 100))
-    has_rain_code = wcode in rain_codes
+    future_codes = numeric_series(h72, "weather_code")
+    has_rain_code = wcode in rain_codes or bool(future_codes.isin(rain_codes).any())
     if total_precip_72 > 10 or (has_rain_code and precip > 0.5):
         indices["umbrella"] = {"level": "必带伞", "score": 3, "advice": "未来72h有明显降水，出门务必带伞", "color": "humid"}
-    elif total_precip_72 > 0.1 or precip_prob >= 40 or has_rain_code:
+    elif total_precip_72 >= 0.1 or precip >= 0.1 or precip_prob >= 40 or has_rain_code:
         indices["umbrella"] = {"level": "建议备伞", "score": 2, "advice": "有降水可能，建议随身携带雨具", "color": "rain"}
     else:
         indices["umbrella"] = {"level": "无需带伞", "score": 0, "advice": "未来72h无明显降水", "color": "sev-best"}
@@ -482,7 +548,7 @@ def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None):
     elif ssd >= 20:
         indices["comfort"] = {"level": "较舒适", "score": round(ssd, 1), "advice": "少部分人可能感觉微热", "color": "sev-mid"}
     elif ssd >= 15:
-        indices["comfort"] = {"level": "舒适", "score": round(ssd, 1), "advice": "体感舒适宜人，适合户外活动", "color": "sev-best"}
+        indices["comfort"] = {"level": "舒适", "score": round(ssd, 1), "advice": "当前温湿度和风速下体感舒适", "color": "sev-best"}
     elif ssd >= 10:
         indices["comfort"] = {"level": "偏凉", "score": round(ssd, 1), "advice": "体感偏凉，适当添衣", "color": "humid"}
     else:
@@ -532,7 +598,7 @@ def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None):
     dry_score = 100
     dry_score -= min(40, total_precip_72 * 3)
     dry_score -= min(30, max(0, (avg_humid_72 - 70) * 2))
-    dry_score += min(20, avg_wind_72 * 2)  # 微风有利晾晒
+    dry_score = min(100, dry_score + min(20, avg_wind_72 * 2))  # 微风有利晾晒
     if dry_score >= 70:
         indices["drying"] = {"level": "非常适宜", "score": int(dry_score), "advice": "天气干燥有风，适合晾晒衣物", "color": "sev-best"}
     elif dry_score >= 50:
@@ -552,4 +618,46 @@ def _calc_life_indices(fdf, current=None, *, as_of=None, complete=None):
             reason = "缺少天气码，无法估算紫外线" if missing_code else "未来 72 小时所需要素不全，暂无法计算"
             indices[key] = {"level": "数据不足", "score": "—",
                             "advice": reason, "color": "text-secondary"}
+
+    # Comfort describes the sensation at a single time. A short but hazardous
+    # episode must override favourable 72-hour averages for outdoor activities.
+    hazards = []
+    if wcode in (95, 96, 99) or future_codes.isin((95, 96, 99)).any():
+        hazards.append("雷暴")
+    gale = min(warn_rules.gale_levels()["蓝色"], warn_rules.gale_levels(custom={})["蓝色"])
+    if wind >= gale or fields["wind_speed"].ge(gale).any():
+        hazards.append("大风")
+    high = min(warn_rules.high_temp_levels()["黄色"], warn_rules.high_temp_levels(custom={})["黄色"])
+    heat = temp >= high or fields["temperature"].ge(high).any()
+    rain = fields["precipitation"]
+    if (precip >= warn_rules.DAILY_RAIN_LEVELS["大雨"]
+            or rain.rolling(24, min_periods=1).sum().ge(warn_rules.DAILY_RAIN_LEVELS["大雨"]).any()
+            or rain.rolling(12, min_periods=1).sum().ge(min(warn_rules.rainstorm_levels().values())).any()):
+        hazards.append("强降水")
+    if hazards or heat:
+        reason = "、".join(hazards + (["高温"] if heat else []))
+        indices["exercise"] = {"level": "不适宜", "score": 0, "color": "sev-bad",
+                               "advice": f"未来72小时内有{reason}风险，相关时段避免户外运动"}
+    if hazards:
+        indices["drying"] = {"level": "不适宜", "score": 0, "color": "sev-bad",
+                             "advice": f"未来72小时内有{'、'.join(hazards)}风险，相关时段避免室外晾晒"}
+    if "雷暴" in hazards or "强降水" in hazards:
+        indices["umbrella"] = {"level": "防范风雨", "score": 3, "color": "sev-bad",
+                               "advice": "雷暴或强降水时段尽量留在室内，避开积水路段"}
+        indices["carwash"] = {"level": "不适宜", "score": 0, "color": "sev-bad",
+                              "advice": "有雷暴或强降水风险，建议暂缓洗车"}
+    elif has_rain_code or precip >= .1 or total_precip_72 >= .1:
+        if field_complete["precipitation"] and indices["carwash"]["level"] == "适宜":
+            indices["carwash"] = {"level": "一般", "score": 1, "color": "sev-mid",
+                                  "advice": "有降水可能，建议暂缓洗车"}
+        for key, advice in (("exercise", "选择无雨时段运动"), ("drying", "避开降水时段晾晒")):
+            if indices[key]["level"] in ("适宜", "较适宜", "非常适宜"):
+                indices[key] = {"level": "需择时", "score": "—", "advice": advice, "color": "sev-mid"}
+
+    is_day = current.get("is_day") if current is not None else None
+    if is_day not in (0, 1) and as_of is not None:
+        local_hour = beijing_time(as_of).hour
+        is_day = 6 <= (local_hour - 8 + (longitude if longitude is not None else 120) / 15) % 24 < 18
+    if is_day == 0 and np.isfinite(wcode):
+        indices["uv"] = {"level": "夜间", "score": "—", "advice": "夜间不估算紫外线强度", "color": "text-secondary"}
     return indices

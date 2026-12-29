@@ -69,7 +69,7 @@ def test_schema_revokes_public_execute_and_grants_authenticated():
     因此 revoke 必须显式带上 anon，只收 public 不够。
     """
     section = _quota_section()
-    for fn in ("get_vision_quota()", "begin_vision_call()"):
+    for fn in ("get_vision_quota()", "begin_vision_call(bigint)"):
         assert "revoke execute on function public.%s from public, anon;" % fn in section, fn
         assert "grant execute on function public.%s" % fn in section, fn
     assert "to authenticated, service_role" in section
@@ -165,7 +165,7 @@ def test_vision_rpc_returns_none_when_not_logged_in():
 def test_vision_rpc_returns_none_on_exception():
     """服务不可用返回 None，与「配额用完」区分开，调用方需分别处置。"""
     with _patched_db(None, error=RuntimeError("boom")):
-        assert db.begin_vision_call() is None
+        assert db.begin_vision_call(6000) is None
 
 
 def test_vision_rpc_returns_none_on_non_ok_payload():

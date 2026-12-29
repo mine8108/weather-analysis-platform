@@ -2,61 +2,31 @@
 from __future__ import annotations
 
 import csv
-from decimal import Decimal, ROUND_HALF_EVEN
 from datetime import datetime
 import math
 
 import pandas as pd
 
-from modules.aqi import level_of
+from config import AQI_STANDARD_LABEL
+from modules.aqi import comprehensive_aqi, level_of
 from modules.city_catalog import CITY_LIBRARY
 from modules.nwp.time_window import beijing_time
 from modules.weather_view_model import number
 
-STANDARD = "HJ 633—2026"
+STANDARD = AQI_STANDARD_LABEL
 OWM = "https://api.openweathermap.org/data/2.5/air_pollution/forecast"
 CITY = "https://quotsoft.net/air/data/china_cities_"
 CAMS_NAME = "Open-Meteo · CAMS"
 OWM_NAME = "OpenWeather"
 MONITOR = "中国环境监测总站 · Quotsoft"
-# HJ 633—2026 sections 4.2–4.3, 5.3.1 and table 3. Hourly reporting
-# uses the daily concentration breakpoints for PM. CO is in tenths of mg/m³.
-_BOUNDS = {
-    "pm2_5": (0, 35, 60, 115, 150, 250, 350, 500),
-    "pm10": (0, 50, 120, 250, 350, 420, 500, 600),
-    "so2": (0, 150, 500, 650, 800),
-    "no2": (0, 100, 200, 700, 1200, 2340, 3090, 3840),
-    "co": (0, 50, 100, 350, 600, 900, 1200, 1500),
-    "o3": (0, 160, 200, 300, 400, 800, 1000, 1200),
-}
-_INDEX = (0, 50, 100, 150, 200, 300, 400, 500)
-_NAMES = dict(pm2_5="PM2.5", pm10="PM10", so2="SO₂", no2="NO₂", co="CO", o3="O₃")
-
-
-def _subindex(key, value):
-    bounds = _BOUNDS[key]
-    factor = 10 if key == "co" else 1
-    x = int((Decimal(str(value)) * factor).to_integral_value(rounding=ROUND_HALF_EVEN))
-    if x >= bounds[-1]:
-        return _INDEX[len(bounds) - 1]  # Hourly SO₂ is capped at 200.
-    for i, upper in enumerate(bounds[1:]):
-        if x <= upper:
-            span = upper - bounds[i]
-            delta = (x - bounds[i]) * (_INDEX[i + 1] - _INDEX[i])
-            return _INDEX[i] + (delta + span - 1) // span
+_COMPONENTS = ("pm2_5", "pm10", "so2", "no2", "co", "o3")
 
 
 def estimate(concentrations):
-    """Do not inject rounded values into upstream model arrays or other analysis pages."""
-    valid = {k: v for k in _BOUNDS if (v := number(concentrations.get(k))) is not None and v >= 0}
-    indices = {k: _subindex(k, v) for k, v in valid.items()}
-    aqi = max(indices.values(), default=None)
-    incomplete = len(indices) != len(_BOUNDS)
-    if incomplete and (aqi is None or aqi <= 100):
-        aqi = None
-    primary = "、".join(_NAMES[k] for k, x in indices.items() if x == aqi) if aqi and aqi > 50 else None
-    return dict(aqi=aqi, level=level_of(aqi) if aqi is not None else "数据不足",
-                primary=primary, incomplete=incomplete)
+    """Keep raw model concentrations separate from the rounded hourly index."""
+    result = comprehensive_aqi(concentrations)
+    return dict(aqi=result["aqi"], level=result["level"] if result["aqi"] is not None else "数据不足",
+                primary="、".join(result["primary_all"]) or None, incomplete=result["incomplete"])
 
 
 def openweather_frame(payload, city, as_of):
@@ -80,7 +50,7 @@ def openweather_frame(payload, city, as_of):
         if stamp != stamp.floor("h") or stamp < now - pd.Timedelta(hours=12) or stamp > now + pd.Timedelta(days=6):
             raise ValueError
         gases = point["components"]
-        values = {k: number(gases.get(k)) for k in _BOUNDS}
+        values = {k: number(gases.get(k)) for k in _COMPONENTS}
         if values["co"] is not None:
             values["co"] /= 1000
         rows.append(dict(timestamp=stamp, **values, **estimate(values)))
@@ -95,12 +65,19 @@ def openweather_frame(payload, city, as_of):
 
 
 def city_name(city):
-    """Only an explicit city or a close library coordinate can identify a city aggregate."""
+    """Reject contradictory known city names before looking up city-wide observations."""
     lat, lon = city["lat"], city["lon"]
     if not (17 <= lat <= 54 and 73 <= lon <= 135):
         return ""
     name = city.get("zh", "").removesuffix("市")
     if name and all("一" <= c <= "鿿" for c in name) and name not in ("坐标", "当前位置", "自定义"):
+        # A user may label the same point differently. Never select a distant
+        # library city's monitor merely because a custom label matches its name.
+        known = [c for c in CITY_LIBRARY if c["zh"] == name]
+        if known and not any(math.hypot(c["lat"] - lat, c["lon"] - lon) <= .5 for c in known):
+            return ""
+        if not known and any(math.hypot(c["lat"] - lat, c["lon"] - lon) <= .06 for c in CITY_LIBRARY):
+            return ""
         return name
     for c in CITY_LIBRARY:
         if math.hypot(c["lat"] - lat, c["lon"] - lon) <= .06:

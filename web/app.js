@@ -1,6 +1,27 @@
 import {api, state, esc, refresh, go, toast, embedded} from './common.js';
 
 const root=document.querySelector('#app');
+performance.mark('workbench-script');
+// These files style signed-in views only. Keep the shell's final layout overrides last.
+const styles=new Map();
+function viewStyles(file) {
+  if(!styles.has(file)){
+    const template=document.getElementById('view-styles').content;
+    const sheet=template.querySelector(`link[data-module="${file}"]`);
+    if(!sheet)return;
+    const link=sheet.cloneNode(true);
+    styles.set(file,new Promise((resolve,reject)=>{
+      link.onload=resolve;
+      link.onerror=()=>{
+        link.remove();
+        styles.delete(file);
+        reject(Error('页面样式加载失败，请重试。'));
+      };
+    }));
+    document.getElementById('shell-layout').before(link);
+  }
+  return styles.get(file);
+}
 let openThresholds=false;
 const paths={
   wall:'M6 18a4.5 4.5 0 0 1-.4-9 6.8 6.8 0 0 1 13 1.2A4 4 0 1 1 18 18Z',
@@ -165,8 +186,17 @@ async function shell(){
   });
   on('#settings',()=>{$('#clear').disabled=['wall','cloud','manual','admin'].includes(route());$('#preferences').showModal();});
   on('#clear',async()=>{
-    if(!confirm('清除当前模块的会话数据？云端记录不受影响。'))return;
-    await api('/api/reset',{tab:route()});$('#preferences').close();state.dateRange=null;document.dispatchEvent(new CustomEvent('module-reset',{detail:route()}));await refresh();await render();
+    const tab=route(), dialog=$('#preferences'), button=$('#clear');
+    if(!confirm('清除「'+pages[tab][0]+'」的会话数据？云端记录不受影响。'))return;
+    button.disabled=true;
+    try{
+      await api('/api/reset',{tab});
+      dialog.close();
+      document.dispatchEvent(new CustomEvent('module-reset',{detail:tab}));
+      // refresh clears shared date filters only when the underlying dataset changes.
+      await refresh();
+      if(route()===tab || tab==='import')await render();
+    }finally{button.disabled=['wall','cloud','manual','admin'].includes(route());}
   });
   on('#threshold-link',()=>{$('#preferences').close();openThresholds=true;go('charts');});
   on('#manage-cities',async()=>{
@@ -174,7 +204,11 @@ async function shell(){
     (await import('./city-wall.js')).manageCities();
   });
 }
-const route=()=>Object.hasOwn(pages,location.hash.slice(1))?location.hash.slice(1):'wall';
+function route(){
+  if(/^#manual\/ch-\d+$/.test(location.hash))return 'manual';
+  const page=location.hash.slice(1);
+  return Object.hasOwn(pages,page)?page:'wall';
+}
 async function render(){
   const page=route();
   if(!state.user){
@@ -185,6 +219,7 @@ async function render(){
   document.title=label+' · 气象分析工作台';
   if($('#drawer')?.open)$('#drawer').close();
   if($('#account'))$('#account').open=false;
+  if(page==='manual' && mainManualChapter())return;
   if($('.shell'))$('.shell').dataset.section=page;
   root.querySelectorAll('[data-page]').forEach(a=>{if(a.dataset.page===page)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
   const main=$('#content'),node=document.createElement('div');
@@ -192,7 +227,7 @@ async function render(){
   main.replaceChildren(node);node.className='view';node.textContent='正在加载…';
   window.scrollTo(0,0);
   try{
-    const module=await import(`./${file}.js`);
+    const [module]=await Promise.all([import(`./${file}.js`),viewStyles(file)]);
     if(!node.isConnected)return;
     node.replaceChildren();await module[fn](node);
     if(page==='charts'&&openThresholds&&node.isConnected){
@@ -205,8 +240,19 @@ async function render(){
     node.querySelector('button').onclick=render;
   }
 }
+function mainManualChapter(){
+  const manual=$('#content .manual-view');
+  if(!manual)return false;
+  manual.dispatchEvent(new Event('chapter-change'));
+  return true;
+}
 async function mount(){
-  await refresh();if(state.user)await shell();await render();
+  const first=!!root.querySelector('.boot');
+  await refresh();
+  if(first)performance.mark('workbench-session');
+  if(state.user)await shell();
+  await render();
+  if(first)performance.mark('workbench-ready');
 }
 window.addEventListener('hashchange',()=>render().catch(notify));
 mount().catch(e=>{root.innerHTML=`<div class="gate"><div class="glass login"><h1>气象分析工作台</h1><p>${esc(e.message)}</p><a href="./">重新连接</a></div></div>`;});

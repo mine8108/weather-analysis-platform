@@ -1,6 +1,6 @@
 # 气象数据交互分析平台 · Weather Data Analysis Platform
 
-气象工作台支持 Streamlit Community Cloud 和独立部署，两个入口共用同一套界面和接口。用户可以导入气温、气压、湿度、风、云、能见度、天气现象等观测数据，平台自动完成**数据可视化**、**国家预警标准匹配**、**多要素耦合分析**，并生成**公众出行 / 农业生产建议**与可导出的分析报告。
+气象工作台支持 Streamlit Community Cloud 和独立部署，两个入口共用同一套界面和接口。用户可以导入气温、气压、湿度、风、云、能见度、天气现象等观测数据，平台自动完成**数据可视化**、**气象风险筛查**、**多要素耦合分析**，并生成**公众出行 / 农业生产建议**与可导出的分析报告。
 
 > 默认气象和空气质量渠道无需额外申请密钥。OpenWeather 空气质量备用预报可按需启用。进入主程序需先登录，Supabase 配置见下方「登录与多用户私有数据」。
 
@@ -11,15 +11,15 @@
 | 模块 | 功能 |
 |------|------|
 | **数据导入** | 支持 CSV / Excel 上传、网页手动逐条录入、Open-Meteo API 按经纬度+时间自动拉取；智能列名识别；标准模板下载；API 区含 **ERA5（CDS）变量 catalogue 与脚本包下载**（4 款产品全量变量 / 37 个气压层 / 9 组预设 / 按日历和字段数分批下载） |
-| **数据质控** | 内置于「数据导入」向导第 2 步，导入后默认展示质量报告：物理量范围校验（温度/气压/湿度/风速等）、相邻时次突跳检测、缺失率统计、百分制数据质量评分 |
+| **数据质控** | 核对列名、日期与时刻、缺失率、重复时次、物理范围和相邻突跳。原始记录保留用于复核，分析时逐要素排除明确无效的数值。地面和气压层资料分开处理。 |
 | **可视化分析** | 温/压/湿/风多要素综合看板、风向风速玫瑰图、要素关系散点矩阵、统计摘要；**要素分布直方图（默认含降水量，可叠加多要素对比）** |
-| **AI 读图解析** | 上传气象图（天气图 / 卫星云图 / 雷达回波 / 模式形势图），由多模态模型输出**六段式结构化解读**（图面要素 → 分布特征 → 关键数值 → 趋势演变 → 风险结论）；图片四重上限（5 张 / 原始 1.5MB / 提交 1.5MB / 合计 7.5MB）；**用量记账与配额**（服务端每用户每日配额，次数与 token 双维度，刷新页面不可绕过；默认每日 10 次 / 8 万 token，默认 DeepSeek Flash，可选 GPT-6.3 Astra，单次生成上限32768且受本次预留预算约束，管理员可在面板按用户调配额；失败同样计费故按尝试计数，并显示本会话累计真实消耗）；**不依赖已导入数据**；可导出 Word（含原图）与 Markdown。调用失败不做文本降级 |
+| **AI 读图解析** | 可单独使用，默认 DeepSeek Flash，可选 GPT-6.3 Astra。每次最多 5 张 PNG、JPEG 或 WebP，单图最多 1600 万像素，原始和提交时分别不超过 1.5 MiB，提交合计不超过 7.5 MiB。默认每日 10 次、8 万 token，每次生成上限 32,768 token 并受预留预算约束。支持 Word（含原图）与 Markdown。 |
 | **报文解码** | 粘贴 METAR / SYNOP 标准报文，自动解析为结构化数据 |
 | **报告导出** | 处理后数据与 GFS 预报数据导出 CSV；一键生成 Word 分析报告（专业版为表格化排版、通俗版为叙述式），报告内不含图片 |
 | **城市天气** | 个人天气墙最多 6 城。内置 300 个地点，另可在线搜索或直接查询坐标。41 城配有专属晴夜、阴夜和雨夜图，普通城市只展示天气。候选地点不取天气，临时查预报不会改关注名单。[图景与地点目录](assets/landmarks/README.md) |
 | **数值预报 (GFS)** | 仅使用 NOAA GFS，最长 16 天。可在 Open-Meteo 和 Dynamical 之间自动切换或手动选择。提供逐日预报、气温与降水趋势、未来 72 小时气温与降温幅度、风玫瑰图和预报验证。空气质量单独获取。天气墙可另用 7Timer!，卡片标明来源。 |
 | **明暗主题** | 浅色 / 暗色一键切换（登录用户偏好云端同步，未登录时本地保存）；全站配色由 `design_tokens` 单一真相源驱动，图表随主题重绘，明暗切换不重载数据 |
-| **用户手册** | 侧边栏「📖 用户使用手册」入口，**14 章**详细说明，不占用 Tab 编号；正文唯一真相源为 `docs/用户使用手册.md`，应用内阅读并可现场导出独立 HTML |
+| **用户手册** | 从右上角账户菜单打开，按章阅读或下载 HTML。14 章正文见 [用户使用手册](docs/用户使用手册.md)。 |
 
 ---
 
@@ -74,7 +74,7 @@ weather_app/
 ├── tests/                      # 自测脚本（无 pytest 亦可直接运行）
 │   ├── conftest.py
 │   ├── test_analyzer.py        # 预警检测与耦合分析 95 条
-│   ├── test_aqi.py             # AQI 断点表结构 / 分指数 / 综合指数 35 条
+│   ├── test_aqi.py             # AQI 断点表结构 / 分指数 / 综合指数 36 条
 │   ├── test_app_state.py       # 会话重置作用域（保留客户端与登录态）4 条
 │   ├── test_data_quality.py    # 数据质控 9 条
 │   ├── test_auth_session.py    # 登录会话 9 条
@@ -88,10 +88,10 @@ weather_app/
 │   ├── test_state_registry.py  # 会话状态注册表完整性 5 条
 │   ├── test_manual.py          # 手册结构与内容契约 25 条
 │   ├── test_nwp_calc.py        # GFS 预报纯计算层 7 条
-│   ├── test_report_export.py   # Word / CSV 报告导出 8 条
+│   ├── test_report_export.py   # Word / CSV 报告导出 9 条
 │   ├── test_theme_assets.py    # 主题样式资源与变量作用域 4 条
 │   ├── test_warn_rules.py      # 预警阈值与等级串单一出口 7 条
-│   ├── test_chart_reader.py    # 读图管线 / 编码策略 / 用量记账 / prompt / 接线 41 条
+│   ├── test_chart_reader.py    # 读图管线 / 编码策略 / 用量记账 / prompt / 接线 45 条
 │   ├── test_ai_narrative.py    # 多模态请求体、空正文诊断、用量回传与报告导出 28 条
 │   ├── test_vision_quota.py    # 读图配额：schema 安全契约 / 数据层 / 纯函数 26 条
 │   ├── test_supabase_backend.py # Supabase 后端契约：自检 / 缓存 RPC / 配额 / 会话 / 邀请码 26 条
@@ -164,7 +164,7 @@ streamlit run app.py
 
 > ⚠️ 注意：`pip install` 与 `streamlit run` 是**终端命令**，请在系统命令行 / Anaconda Prompt 中执行，不要写进 `.py` 文件用 IDE 运行。
 
-**最短上手路径**：Tab1 数据导入（上传 `示例数据/示例气象数据.csv`，在第 2 步查看质量报告）→ Tab2 可视化分析 → **Tab4 报告导出**生成 Word 报告。Tab3 的「AI 读图解析」**不依赖已导入数据**，可随时上传一张天气图体验。完整操作见侧边栏「📖 用户使用手册」或 `docs/用户使用手册.md`。
+**首次体验**　在「数据导入」上传 `示例数据/示例气象数据.csv`，核对质量报告后进入「可视化分析」，最后在「报告导出」生成 Word。替换数据前，如果上一份数据的内存占用不超过 4 MiB，可在数据检查页恢复一次。重置导入模块或结束会话后不可恢复。操作说明见 [用户使用手册](docs/用户使用手册.md)。
 
 ---
 
@@ -177,16 +177,16 @@ python -B tests/test_analyzer.py         # 预警检测与耦合分析 95 条
 python -B tests/test_data_quality.py     # 数据质控 9 条
 python -B tests/test_auth_session.py     # 登录会话 9 条
 python -B tests/test_codec.py            # 报文解码
-python -B tests/test_aqi.py              # AQI 断点表 / 分指数 / 综合指数 35 条
+python -B tests/test_aqi.py              # AQI 断点表 / 分指数 / 综合指数 36 条
 python -B tests/test_era5_guide.py       # ERA5 目录、参数和请求分批
 python -B tests/test_manual.py           # 手册结构与内容契约 25 条
-python -B tests/test_chart_reader.py     # 读图管线、编码策略与用量记账 41 条
+python -B tests/test_chart_reader.py     # 读图管线、编码策略与用量记账 45 条
 python -B tests/test_vision_quota.py     # 读图配额与 schema 安全契约 26 条
 python -B tests/test_supabase_backend.py # Supabase 后端契约 26 条
 python -B tests/test_release_surface.py  # 版本/依赖/Secrets/CI 契约 18 条
 ```
 
-其余用例用 pytest 运行全部（当前共 **723** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
+其余用例用 pytest 运行全部（当前共 **863** 项，`tests/test_weather_wall.py` 依赖 pytest，其中的 AppTest 用例单跑需要登录态）。
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
@@ -233,6 +233,8 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 | `timestamp` | 观测时间 | YYYY-MM-DD HH:MM[:SS] |
 | `temperature` | 气温 | ℃ |
 | `pressure` | 本站气压 | hPa |
+| `sea_level_pressure` | 海平面气压 | hPa |
+| `pressure_level_hpa` | 等压面层次 | hPa |
 | `humidity` | 相对湿度 | % |
 | `wind_speed` | 风速 | m/s |
 | `wind_direction` | 风向 | °（0–360） |
@@ -250,7 +252,7 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 
 本仓库已按 Streamlit Cloud 规范准备好（`app.py` 在根目录、`requirements.txt`、`runtime.txt`、`.streamlit/config.toml` 齐全）。
 
-`app.py` 使用 `st.App` 同端口挂载 `/workbench/`，不需要额外服务器。云端保留现有 Secrets，关闭 `WEATHER_LOCAL_PREVIEW`。若使用其他域名，请在 Secrets 顶层将 `WEATHER_ORIGIN` 设为该站精确的 HTTPS 来源，不含路径。Community Cloud 过滤应用 Cookie 和部分请求头，工作台用同源 POST 和仅存在于当前标签页内存中的随机会话标识。刷新、关闭页面或重启实例前请先保存或导出数据，重新进入时需要登录。旧站的完整回退点为 `rollback/streamlit-20261212`，可通过还原发布提交再重启恢复。
+`app.py` 使用 `st.App` 同端口挂载 `/workbench/`，不需要额外服务器。云端保留现有 Secrets，关闭 `WEATHER_LOCAL_PREVIEW`。若使用其他域名，请在 Secrets 顶层将 `WEATHER_ORIGIN` 设为该站精确的 HTTPS 来源，不含路径。Community Cloud 过滤应用 Cookie 和部分请求头，工作台用同源 POST 和仅存在于当前标签页内存中的随机会话标识。刷新、关闭页面或重启实例前请先保存或导出数据，重新进入时需要登录。旧站代码回退点为 `rollback/streamlit-20261212`。数据库升级后，回退应用前须先核对版本、数据集和读图配额接口兼容性。
 
 **代码更新后的发布步骤**：为避免多用户同时热重载时的模块导入竞争，生产配置关闭了文件监听。推送代码并确认 CI 通过后，在 Streamlit Cloud 的应用管理菜单选择 **Reboot app**，等待应用重新启动，再用真实页面核对登录与关键功能。重启会短暂中断访问并结束当前会话；仅推送代码不能确认新版本已生效。本地需要热重载时，可在启动前设置 `STREAMLIT_SERVER_FILE_WATCHER_TYPE=auto`。
 
@@ -269,7 +271,7 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 
 排查 Open-Meteo 限流时，在服务端日志中查找含 `provider=Open-Meteo` 和 `status=429` 的行。每次上游拒绝记录一条，`at` 使用 UTC，`operation` 标明请求用途。`reason` 区分分钟、小时、日配额和并发限制，`reason_source` 标明依据是响应正文分类还是限额窗口推断，无法判断时为 `unknown`。`retry_after_s` 是上游建议等待秒数，`cooldown_s` 是预报服务实际采用的等待秒数。可用时记录窗口秒数、额度、剩余额度和重置时间戳，缺失的数值用 `-` 表示。不记录请求参数、账号、地址或响应原文。一次 429 无法单独证明共享出口上的其他应用用尽了额度。
 
-**读图解析默认使用 [DeepSeek Flash](https://api-docs.deepseek.com/guides/vision/)**（`deepseek-flash`），也可选择 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)（`gpt-6.3-astra`，推理强度 `high`）。每次只调用所选模型。DeepSeek 通过官方 Chat Completions 接口流式接收 JSON。Astra 通过 Responses 接口提交一次后台任务，自动查询 180 秒后可手动取回。切换模型与导出不会重新生成。两种模型的输出上限均为 32,768 token，同时受本次预留预算约束，正文目标为 800 至 2,000 字。
+**读图解析默认使用 [DeepSeek Flash](https://api-docs.deepseek.com/guides/vision/)**（`deepseek-flash`），也可选择 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)（`gpt-6.3-astra`，推理强度 `high`）。每次只调用所选模型。DeepSeek 通过官方 Chat Completions 接口流式接收 JSON。Astra 通过 Responses 接口提交一次后台任务，连续 3 次取回失败或自动查询达到 180 秒后可手动取回，也可二次确认结束本地追踪。停止追踪不会取消服务商任务。切换模型与导出不会重新生成。两种模型的输出上限均为 32,768 token，同时受本次预留预算约束，正文目标为 800 至 2,000 字。
 
 在服务端环境变量或 Streamlit Secrets 顶层分别设置 `DEEPSEEK_API_KEY` 和 `OPENAI_API_KEY`。两家凭据独立，缺少所选服务商密钥时禁用生成。旧 Qwen 凭据不会用于 DeepSeek。独立工作台不加载 `.env.local`，仅旧版 Streamlit 入口支持用该文件补充本地密钥。
 
@@ -277,9 +279,11 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 
 ## 🔔 预警标准
 
-预警阈值体系依据**中国气象局《气象灾害预警信号发布与传播办法》（第 16 号令）**的国家标准实现，覆盖高温、寒潮、大风、大雾、暴雨、霜冻、雷电、霾八类灾害的蓝/黄/橙/红四级。侧边栏「自定义检测阈值」面板提供**七组**输入：高温、大风、大雾、暴雨、霜冻、霾、雷电（雷电为时间窗口而非数值阈值）。默认值即国家标准值，修改后点「[OK] 应用自定义阈值」生效，仅影响当前会话；`analyzer.set_custom_thresholds()` 亦可在代码侧覆盖。
+工作台参考中国气象局《气象灾害预警信号发布与传播办法》及相关指标，提供高温、寒潮、大风、大雾、暴雨、霜冻、雷电、霾八类风险筛查。历史观测按站和资料截止时刻回顾，预报风险从查询时刻评估。地面建议不套用于气压层。可在「可视化分析」的预警阈值设置中调整七组参数，作用于当前会话。结果仅供分析，正式预警以当地气象部门发布为准。
 
-天气墙和数值预报从逐小时模式浓度按 HJ 633—2026 估算 AQI，标注为“模式估算”。城市监测值沿用发布值，不用于生成未来曲线。其他模块仍沿用 `config.AQI_STANDARD_LABEL` 和 `config.LIMIT_STANDARD_LABEL` 分别标注 AQI 计算口径与浓度达标限值。
+天气墙和数值预报按 HJ 633—2026 估算逐时 AQI，城市监测值沿用发布值。观测日均筛查按站点、北京时间自然日和污染物分别计算，至少需要 20 个有效整点，按 GB 3095—2026 对应阶段的二级限值筛查。NOx 与 NO₂ 分列。2026 年 3 月 1 日前、合成时间和气压层资料仅作描述。
+
+GFS 日气温统计当日 00 至 23 时，小时降水以结束时刻归属当日 01 时至次日 00 时。预报 CSV 可多一行次日 00 时的降水，气温等瞬时量留空。覆盖不足时仅列有效小时小计。预报验证按真实北京时间整点配对，多站文件需指定站号。
 
 ---
 
@@ -303,11 +307,11 @@ python -B research/check_era5_variables.py --cache .cache-era5   # ERA5 变量�
 
 ### 2. 建表与行级安全
 
-- 新项目在 Supabase SQL Editor 执行 `sql/schema.sql`。已有项目先核查版本、授权差异和备份，待在途读图结算后在隔离库验证升级。数据库已为 `2026-12-12` 且权限自检通过时，无需因更换网站而重放 SQL。
+- 新项目在 Supabase SQL Editor 执行 `sql/schema.sql`。已有项目先核查版本、授权差异和备份，待在途读图结算后在隔离库验证升级。本地代码要求数据库版本 `2026-12-29`。升级前请先阅读[云端数据集版本迁移与验收](docs/云端数据集版本迁移与验收.md)，核实数据集版本与读图配额函数均已生效，确认接口刷新后再切换应用。
 - 当前版本检查 9 张表、4 条策略、17 个函数及审计序列。普通客户端只可读取本人的数据集、档案和读图计数，并可删除本人数据集。写入通过配额函数。缓存与邀请码由服务端处理。
 - 旧版 `record_vision_usage` 已停止授权。自 2026-10-23 的账本版本起，应用须配套使用 `begin_vision_call` 和 `settle_vision_call`。回退站点时请保留新库权限和账本。
 
-读图现在先原子预留每日剩余预算，再发起模型请求，同一用户通常同时只允许一笔在途调用。可信用量到达后幂等结算并释放余量；超时或缺少可靠用量时按全额预留预算计入配额。配额服务不可用、结算服务未配置、供应商拒绝输出预算参数时停止调用。`SUPABASE_SERVICE_ROLE_KEY` 还用于可信结算，必须仅存在于服务端。进程中断后未结算的预留不会自动返还，当日新调用受限，次日使用新账期；不要未经核账直接清零。
+读图先核对最低预算，再原子预留当日剩余预算。余额不足时不发起请求，不扣次数，不进入冷却。仅在可信服务端确认从未提交时才退还本次预留和次数。收到可靠用量后按实际用量结算，无法确认用量时按原调用日的预留预算计入配额。配额或结算服务不可用时停止新调用。`SUPABASE_SERVICE_ROLE_KEY` 必须仅存在于服务端。未结算的预留请先核账。
 
 本地 PostgreSQL 行为验证可单独执行，使用 PGlite 运行仓库实际 SQL，不连接生产项目：
 
@@ -333,8 +337,8 @@ npm test --prefix tests/sql
 
 ### 5. 邀请码注册与存储配额
 - **注册授权**：公开注册已关闭。管理员在登录页底部「🔧 管理员入口」输入 `ADMIN_PASSWORD` 解锁后，可生成邀请码（128 bit、每码一次性、默认 7 天有效）发给用户；管理员可一键作废全部未使用邀请码。用户注册时填邀请码 → 服务端校验并建账号 → 自动登录。
-- **存储配额**：每位用户默认 10 MB（数据以 CSV 文本存于 `datasets.csv_text`，名称字节也计入）。保存数据集前按 `OCTET_LENGTH(csv_text) + OCTET_LENGTH(name)` 累计校验，超额拒绝并提示。管理员可在面板内按用户调整配额（MB）。
-- 侧边栏实时显示「☁️ 云存储 已用 / 配额 MB」进度条，30 秒缓存，保存/删除后自动失效。
+- **存储配额**　默认 10 MiB。每个数据集最多保留当前版和上一次被覆盖的版本，两版的名称与 CSV 均按实际存储字节计入额度。超额时保留原数据并提示。
+- 「我的数据集」显示已用空间和配额。覆盖保存、打开和删除均核对版本。发生冲突时可先将工作区另存。打开上一版只替换工作区，确认覆盖后才恢复到云端。删除会一并移除两个版本。
 
 ### 6. 保活与备份
 - `.github/workflows/keep-alive.yml` 每 6 小时 ping 一次 Streamlit 与 Supabase REST。需要在 GitHub 仓库 Settings → Secrets 配置 `SUPABASE_URL` 与 `SUPABASE_ANON_KEY`（anon key 可公开）；未配置时 Supabase ping 会自动跳过。
@@ -343,5 +347,5 @@ npm test --prefix tests/sql
 ### 使用说明
 - 未登录只显示登录/注册页；登录后进入主程序。
 - 导入数据后点「💾 保存到云端」，数据存到本人账号下。
-- 重新登录会自动载入最近一次保存的数据集；侧边栏「📂 我的数据集」可切换/删除。
+- 重新登录会自动载入最近一次保存的数据集。右上角账户菜单中的「我的数据集」可切换或删除。
 - 退出登录会清空当前会话的工作数据，避免串号。

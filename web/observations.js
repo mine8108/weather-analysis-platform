@@ -13,7 +13,7 @@ function syncRevision() {
 }
 document.addEventListener('session-refresh', syncRevision);
 document.addEventListener('module-reset', ({detail}) => {
-  if (detail === 'charts') { lastMode = 'dashboard'; state.obsStation = ''; }
+  if (detail === 'charts') lastMode = 'dashboard';
   if (detail === 'export') reportStyle = 'professional';
 });
 const glyphs = {
@@ -65,6 +65,7 @@ function quality(root, report) {
   const sources = $(root,'[data-sources]');
   sources.hidden = true;
   const unknown = report.columns.filter(c=>!report.known.includes(c));
+  const previous = state.dataset?.previous, revisionAtRender = state.revision;
   target.hidden = false;
   target.innerHTML = `<div class="obs-heading"><div><h2>数据检查</h2><p class="muted">${esc(report.source)}　${esc(report.method || '')}</p></div>
     <div class="row"><button data-new>继续导入</button><button class="primary" data-next>前往可视化分析</button></div></div>
@@ -74,7 +75,8 @@ function quality(root, report) {
       <p>已识别　${esc(report.known.join('、') || '无')}</p><p>其他字段　${esc(unknown.join('、') || '无')}</p></details>
     <details open><summary>数据预览 · 前 ${report.preview.length} 条</summary>${table(report.preview)}</details>
     <div data-period></div><small class="muted" data-selected></small>
-    <div class="row"><button data-ai>AI 读图解析</button>
+    ${state.dataset && !state.dataset.canRemember?'<small class="muted">此数据集占用内存较大，下次切换后无法撤销。请先下载或另存。</small>':''}
+    <div class="row">${previous?'<button data-undo>恢复上次工作区数据</button>':''}<button data-ai>AI 读图解析</button>
     <button data-export>报告导出</button>${state.offline?'':'<button data-cloud>保存到云端</button>'}</div>`;
   const selected=$(target,'[data-selected]');
   let revision=0;
@@ -93,6 +95,15 @@ function quality(root, report) {
   action(target, '[data-cloud]', () => go('cloud'));
   action(target, '[data-next]', () => go('charts'));
   action(target, '[data-export]', () => go('export'));
+  action(target, '[data-undo]', async () => {
+    if (!confirm(`恢复「${previous.source}」的 ${count(previous.rows)} 条记录？当前工作区将被替换，只能恢复一次，云端记录不变。`))return;
+    const restored=await request('import',{kind:'undo',expectedRevision:revisionAtRender});
+    await refresh();
+    if (!root.isConnected)return;
+    quality(root,restored);
+    $(root,'.obs-history').innerHTML=historyHtml();
+    toast(`已恢复 ${count(restored.rows)} 条记录`,'success');
+  });
   action(target,'[data-new]',()=>{
     target.hidden=true;
     sources.hidden=false;
@@ -123,6 +134,10 @@ export async function renderImport(root) {
   action(root,'[data-template]',()=>save('template'));
   const panes = all(root,'.obs-method');
   const accept = async body => {
+    if (state.dataset && !state.dataset.canRemember &&
+        !confirm('当前数据较大，本次操作后无法恢复到当前版本。请先下载或另存。确认继续？')) {
+      return false;
+    }
     const report = await request('import',body);
     state.dateRange = null;
     await refresh();
@@ -150,6 +165,7 @@ function filePane(pane, accept) {
     <form hidden class="obs-file-form stack"><div class="row"><strong data-file></strong><button type="button" data-cancel>移除</button></div>
     <div class="grid"><label>时间识别<select name="mode"><option value="auto">自动识别</option><option value="custom">指定时间列</option><option value="sequence">使用序号时间轴（合成日期）</option></select></label>
     <label hidden>时间列名<input name="column" placeholder="填写原文件中的列名"></label></div>
+    <small class="muted">日期与时刻分列时可用 date 和 time。北京时间可直接填入，UTC 时间请使用 time_utc 列名或带 Z 的时间戳。序号时间轴仅用于展示。</small>
     <div class="row"><button class="primary" type="submit">导入并检查</button><span class="muted">支持 CSV、TXT、XLSX。请保留原始站号与列名。</span></div></form>`;
   const area = $(pane,'.obs-drop'), input = $(pane,'[type=file]'), form = $(pane,'form');
   const {mode, column} = form.elements;
@@ -178,8 +194,34 @@ function filePane(pane, accept) {
     const data = new FormData();
     data.set('file',file);
     data.set('column',mode.value==='sequence'?'__sequence__':mode.value==='custom'?column.value.trim():'');
-    await accept(data);
+    if(await accept(data)===false)return;
     reset();
+  });
+}
+
+function confirmMerge(pane, preview) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'obs-merge';
+  dialog.setAttribute('aria-labelledby','merge-title');
+  dialog.innerHTML = `<form method="dialog" class="stack">
+    <h2 id="merge-title">核对追加结果</h2>
+    <p>原有 <strong>${count(preview.before)}</strong> 条，本次提交 <strong>${count(preview.submitted)}</strong> 条。
+      合并后共 <strong>${count(preview.after)}</strong> 条。</p>
+    <div class="obs-metrics">${metric('新增',count(preview.added))}${metric('更新',count(preview.replaced))}${metric('原样保留',count(preview.unchanged))}</div>
+    ${preview.duplicates?`<p class="obs-warning">本批存在 ${count(preview.duplicates)} 条重复记录，将按站点和时间合并。</p>`:''}
+    <small class="muted">同一站点、同一时刻只更新本次填写的字段。没有时间的原记录保留。</small>
+    <div class="row"><button value="cancel" autofocus>返回检查</button><button class="primary" value="confirm">确认追加</button></div>
+  </form>`;
+  pane.append(dialog);
+  return new Promise(resolve => {
+    function cancel() { if(dialog.open)dialog.close('cancel'); }
+    window.addEventListener('hashchange',cancel,{once:true});
+    dialog.onclose = () => {
+      window.removeEventListener('hashchange',cancel);
+      dialog.remove();
+      resolve(dialog.returnValue==='confirm' && pane.isConnected);
+    };
+    dialog.showModal();
   });
 }
 
@@ -191,7 +233,7 @@ function manualPane(pane, accept) {
     <label>站点 ID<input name="station_id" maxlength="80" placeholder="如 001"></label>
     ${Object.entries(fields).map(([k,label])=>`<label>${label}<input name="${k}" type="number" step="${k==='weather_code'?1:'any'}" ${maxima[k]?`min="0" max="${maxima[k]}"`:''}></label>`).join('')}</div>
     <div class="row"><button type="submit">添加记录</button><button type="button" data-clear>清空手动记录</button></div></form>
-    <div data-draft></div><div class="row"><label class="obs-check"><input type="checkbox" name="append" checked>追加到当前数据集，重复时间与站点保留最新记录</label>
+    <div data-draft></div><div class="row"><label class="obs-check"><input type="checkbox" name="append" checked>追加到当前数据集，提交前核对新增与更新数量</label>
     <button class="primary" data-use disabled>导入并检查</button></div>`;
   const form=$(pane,'form'), use=$(pane,'[data-use]');
   function render() {
@@ -220,11 +262,19 @@ function manualPane(pane, accept) {
   use.onclick=async()=>{
     if (!rows.length || use.disabled) return;
     use.disabled=true;
+    const controls=[...form.elements, $(pane,'[name=append]')];
+    const body={kind:'manual',rows:rows.slice(),append:$(pane,'[name=append]').checked};
+    controls.forEach(el=>{el.disabled=true;});
     try {
-      await accept({kind:'manual',rows,append:$(pane,'[name=append]').checked});
+      if(body.append && state.dataset) {
+        const preview=await request('import',{...body,preview:true});
+        if(!pane.isConnected || !await confirmMerge(pane,preview))return;
+        body.expectedRevision=preview.revision;
+      }
+      if(await accept(body)===false)return;
       draftRows=rows=[];
     } catch(e) { toast(e.message,'error'); }
-    finally { render(); }
+    finally { controls.forEach(el=>{el.disabled=false;}); render(); }
   };
 }
 
@@ -532,7 +582,8 @@ function periodBar(root,onChange,allowCsv=true) {
     <label>结束日期<input type="date" min="${esc(ds.start)}" max="${esc(ds.end)}" value="${esc(to)}" name="end"></label>
     <button data-reset>全部时段</button>`:''}
     ${ds.columns.includes('station_id')?`<label>站号（可选）<input name="focus" value="${esc(state.obsStation||'')}" placeholder="全部站点" maxlength="160"></label>`:''}
-    ${allowCsv?`<button data-csv>${icon('down')}导出当前范围</button>`:''}</div>`;
+    ${allowCsv?`<button data-csv>${icon('down')}导出当前范围</button>`:''}</div>
+    ${ds.missingTime?`<small class="muted">数据集中有 ${count(ds.missingTime)} 条记录缺少有效时间。选择日期区间会将它们排除，点“全部时段”可重新纳入。</small>`:''}`;
   const summary=box.closest('.obs-range')?.querySelector('summary');
   if(summary) summary.textContent=rangeTitle();
   const changed=async()=>{
@@ -541,7 +592,7 @@ function periodBar(root,onChange,allowCsv=true) {
   };
   function rangeTitle(){
     const dates=state.dateRange || (ds.start&&ds.end ? [ds.start,ds.end] : []);
-    return ['筛选范围',dates.join(' 至 '),state.obsStation||''].filter(Boolean).join(' · ');
+    return ['筛选范围',ds.missingTime&&!state.dateRange?'全部时段（含无时间记录）':dates.join(' 至 '),state.obsStation||''].filter(Boolean).join(' · ');
   }
   const focus=$(box,'[name=focus]');
   if(focus) focus.onchange=()=>busy(null,async()=>{state.obsStation=focus.value.trim();await changed();});
@@ -586,12 +637,13 @@ async function thresholdForm(container,redraw) {
 
 function alerts(data) {
   if(!data) return '';
-  return `<section class="panel"><div class="obs-heading"><h2>观测事件</h2><span>质量评分 ${esc(data.score)} / 100</span></div>
+  return `<section class="panel"><div class="obs-heading"><h2>观测时段事件回顾</h2><span>质量评分 ${esc(data.score)} / 100</span></div>
+    <p class="muted">按所选时段内各站最后一条有效观测的时刻回溯。仅供复盘，当前风险请查阅当地气象部门发布的信息。</p>
     ${data.warnings.length?data.warnings.map(w=>`<div class="obs-warning"><strong>${esc(w.type)} · ${esc(w.level)}</strong>　${esc(w.detail)}</div>`).join(''):
-      `<p class="muted">${data.status==='complete'?'当前范围未检出预警事件。':'当前可判定的项目中未检出预警事件。'}</p>`}
-    ${data.notes.length?`<details><summary>数据质量与检测范围</summary>${list(data.notes)}</details>`:''}
-    ${data.public.length?`<details><summary>公众出行建议</summary>${list(data.public)}</details>`:''}
-    ${data.agriculture.length?`<details><summary>农业生产建议</summary>${list(data.agriculture)}</details>`:''}</section>`;
+      `<p class="muted">${data.status==='unavailable'?'资料不适用于地面事件判定，未进行检测。':data.status==='complete'?'当前范围没有匹配的观测事件。':'当前可判定的项目中没有匹配的观测事件。'}</p>`}
+    ${data.notes.length?`<details ${data.status==='unavailable'?'open':''}><summary>数据质量与检测范围</summary>${list(data.notes)}</details>`:''}
+    ${data.public.length?`<details><summary>观测期公众影响</summary>${list(data.public)}</details>`:''}
+    ${data.agriculture.length?`<details><summary>观测期农业影响</summary>${list(data.agriculture)}</details>`:''}</section>`;
 }
 
 function chartSettings(host, mode, output, params, redraw) {
@@ -605,7 +657,8 @@ function chartSettings(host, mode, output, params, redraw) {
     html=field('left','左轴要素',choices,'left' in params?params.left||'':keys[0])+
       field('right','右轴要素',choices,'right' in params?params.right||'':keys[1]||'')+
       field('agg','时间聚合',{'':'原始时次','3h':'3 小时','6h':'6 小时','12h':'12 小时','1D':'日尺度'},params.agg||'');
-    if(output.dualStations) html+=field('station','站点',Object.fromEntries(output.dualStations.map(s=>[s,s])),params.station);
+    if(output.dualStations) html+=field('station','站点',
+      {'':'全部站点（分别聚合）',...Object.fromEntries(output.dualStations.map(s=>[s,s]))},params.station||'');
   }
   if(mode==='stats' && output.stations) {
     html=field('field','多站点对比要素',fields,params.field)+
@@ -692,9 +745,9 @@ export async function renderCharts(root) {
       params=next;
       chartSettings(settings,mode,output,params,draw);
       area.innerHTML=`${output.figures.map(()=>'<div class="panel obs-plot"></div>').join('')}
-        <p class="muted">当前 ${count(output.rows)} / ${count(state.dataset.rows)} 条记录 · 图表与报告共用筛选范围，部分图表等间隔抽稀。统计和 CSV 保留完整数据。</p>
+        <p class="muted">当前 ${count(output.rows)} / ${count(state.dataset.rows)} 条记录 · 图表与报告共用筛选范围。图表可能抽稀，统计使用有效样本，CSV 保留筛选范围内的原值。</p>
         ${output.tables.map(t=>`<section class="panel"><h2>${esc(t.title)}</h2>${table(t.data,500)}</section>`).join('')}
-        ${!output.figures.length&&!output.tables.length?'<p class="empty">当前范围缺少此图所需的有效要素。</p>':''}
+        ${!output.figures.length&&!output.tables.length&&!output.notes.length?'<p class="empty">当前范围缺少此图所需的有效要素。</p>':''}
         ${output.notes.length?`<div class="muted">${list(output.notes)}</div>`:''}
         ${alerts(output.analysis)}`;
       for(const [index,element] of all(area,'.obs-plot').entries()){
@@ -740,6 +793,7 @@ export async function renderExport(root) {
       // Server-side preview_html escapes every paragraph and table cell read from the downloaded DOCX.
       preview.innerHTML=result.preview;
       content.innerHTML=`<p>观测记录　${count(result.obsRows)} 条</p><p>预报记录　${count(result.fcRows)} 条</p>
+        ${result.rainTail?'<p class="muted">预报 CSV 另含次日 00 时结束的降水尾行，不增加预报天数。</p>':''}
         ${result.notes.length?`<details><summary>数据质量与分析范围</summary>${list(result.notes)}</details>`:''}`;
       obs.hidden=!result.obsRows;fc.hidden=!result.fcRows;word.disabled=false;
       action(root,'[data-word]',()=>save('export',{action:'word',token:result.token}));

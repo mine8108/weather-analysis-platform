@@ -46,6 +46,7 @@ _register(("active_tab", "import_step", "import_method"), "keep")
 _register((
     "_auto_load_done", "_import_history", "_wall_show", "_manual_open",
     "_warn_fp", "_analysis_result", "_pending_vision_usage",
+    "chart_reader_last_gen", "chart_reader_gen_count", "chart_reader_usage_last", "chart_reader_usage_total",
     "_route_request", "_workbench_session", "_workbench_route", "_workbench_entry",
     "wall_cities", "wall_query", "wall_candidate_pick", "_resolve_candidates",
     "_wall_notice", "_geo_consumed", "_relocate", "_wall_cover",
@@ -73,9 +74,7 @@ _register((
 
 _register((
     "chart_reader_images", "chart_reader_text", "chart_reader_meta",
-    "chart_reader_report_images", "chart_reader_last_gen",
-    "chart_reader_gen_count", "chart_reader_usage_last",
-    "chart_reader_usage_total", "chart_reader_result", "chart_reader_input_fingerprint",
+    "chart_reader_report_images", "chart_reader_result", "chart_reader_input_fingerprint",
     "chart_reader_selected_evidence", "chart_reader_upload_version", "chart_reader_note_saved", "chart_reader_source_image",
     "chart_reader_model_profile", "chart_reader_result_profile", "chart_reader_job_id",
     "chart_reader_job_images", "chart_reader_job_notice",
@@ -96,6 +95,7 @@ KNOWN_PREFIXES = (
     "ww_del_",         # weather_wall 城市删除按钮
     "_preview_",       # isolated preview_workbench.py fixtures, never read by app.py
     "chart_input_upload_", "ai_evidence_", "ai_source_",
+    "chart_reader_end_confirm_",
 )
 
 # widget key 注册表：只用于 CI 校验，不参与重置（Streamlit 会自行重建）

@@ -29,16 +29,19 @@ def client():
 
 
 def _weather(session, url, params):
+    grid = dict(latitude=float(params["latitude"]), longitude=float(params["longitude"]),
+                timezone="Asia/Shanghai", utc_offset_seconds=28800)
     if "current" in params:
-        return {"current": {"time": "2026-01-02T15:30", "temperature_2m": 21, "carbon_monoxide": 2200,
+        stamp = forecast.datetime.now(forecast.BEIJING).isoformat(timespec="minutes")
+        return {**grid, "current": {"time": stamp, "temperature_2m": 21, "carbon_monoxide": 2200,
                             "pm2_5": 60, "pm10": 90, "sulphur_dioxide": 5, "nitrogen_dioxide": 8, "ozone": 99}}
     days = params.get("forecast_days", 1)
-    start = params.get("start_date", pd.Timestamp.now(tz="Asia/Shanghai").date())
+    start = params.get("start_date", forecast.datetime.now(forecast.BEIJING).date())
     times = pd.date_range(start, periods=24 * days, freq="h")
     cols = {key: [2.0] * len(times) for key in params["hourly"].split(",")}
     if url == forecast.WEATHER:
         cols.update(temperature_2m=[20 + 2 * (i // 24) for i in range(len(times))])
-    return {"hourly": {"time": times.astype(str).tolist(), **cols}}
+    return {**grid, "hourly": {"time": times.astype(str).tolist(), **cols}}
 
 
 def test_wall_and_quota(client, monkeypatch):
@@ -81,7 +84,12 @@ def test_query_history_verification_and_download(client, monkeypatch):
     assert client.post("/api/forecast/trend", json={**token, "hours": 6, "probability": True}).json()["hours"] == 6
     assert client.post("/api/forecast", json={**data, "lat": 100}).status_code == 400
     csv = client.post("/api/forecast/download", json=token)
-    assert len(pd.read_csv(BytesIO(csv.content))) == 24
+    exported = pd.read_csv(BytesIO(csv.content), parse_dates=["timestamp", "precipitation_interval_start"])
+    assert len(exported) == 25 and exported.temperature.count() == exported.precipitation.count() == 24
+    assert pd.isna(exported.precipitation.iloc[0]) and pd.isna(exported.temperature.iloc[-1])
+    assert exported.timestamp.iloc[-1] - exported.timestamp.iloc[0] == pd.Timedelta(days=1)
+    assert exported.precipitation_interval_start.iloc[-1] == exported.timestamp.iloc[-2]
+    assert exported.precipitation.sum() == result["summary"]["precipitation"] == 48
     assert client.post("/api/forecast", json={**data, "model": None}).status_code == 400
     second = client.post("/api/forecast", json={**data, "days": 3, "provider": "open_meteo"}).json()
     assert second["analysis"]["precision"]["temp_trend"]["diff_mean"] == 4
@@ -225,7 +233,8 @@ def test_wall_retries_only_the_missing_city(monkeypatch):
     batch = [dict(zh="甲", lat=40., lon=116.), dict(zh="乙", lat=30., lon=115.)]
     def fetch(session, url, params):
         if url == forecast.WEATHER:
-            return [{"current": {"temperature_2m": 16}}, {}]
+            stamp = forecast.datetime.now(forecast.BEIJING).isoformat(timespec="minutes")
+            return [{"latitude": 40, "longitude": 116, "current": {"time": stamp, "temperature_2m": 16}}, {}]
         if url == sources.DYNAMICAL:
             assert len(params["queries"]) == 1 and params["queries"][0]["location"]["latitude"] == 30.
             raise HTTPException(502, "模拟中断")
@@ -245,7 +254,7 @@ def test_wall_ranges_require_a_complete_beijing_day_or_forward_window():
     times = pd.date_range("2026-12-12T16:00Z", periods=48, freq="h")
     hourly = dict(time=times.tolist(), temperature_2m=list(range(-10, 38)))
     daily = dict(time=["2026-12-12", "2026-12-13"], temperature_2m_min=[-12, 0], temperature_2m_max=[5, 14])
-    row = dict(current={"temperature_2m": 11}, daily=daily, hourly=hourly)
+    row = dict(current={"time": "2026-12-13T21:45", "temperature_2m": 11}, daily=daily, hourly=hourly)
     today = forecast._wall_row(row, False, as_of)
     assert (today["range_period"], today["t_min"], today["t_max"]) == ("today", 0, 14)
     daily["temperature_2m_min"][1] = None
@@ -468,7 +477,8 @@ def test_overlapping_batches_share_only_common_coordinates(monkeypatch):
             assert second.wait(5)
         else:
             second.set()
-        return {forecast.city_id(x): {"temp": x["lat"]} for x in batch}, []
+        stamp = forecast.datetime.now(forecast.BEIJING).isoformat(timespec="minutes")
+        return {forecast.city_id(x): {"temp": x["lat"], "valid_at": stamp} for x in batch}, []
 
     monkeypatch.setattr(forecast, "_refresh_wall", query)
 
@@ -557,7 +567,10 @@ def test_concurrent_air_fallback_reuses_public_rows_not_account_city(monkeypatch
         entry = owner.result(timeout=8)
         follower = other.result(timeout=8)
     assert entry[key][1]["aqi"] == 42 and entry[forecast.city_id(c)][1]["aqi"] == 31
-    assert follower[key][1]["city"] == b["zh"] and follower[key][1]["aqi"] == 65
-    assert "上次更新" in follower[key][1]["source"]
+    # The follower's label says Shanghai, but the coordinates are in Nanchang.
+    # A contradictory label must neither inherit the owner's reading nor pick
+    # Shanghai's city-level observation by name alone.
+    assert not follower
+    assert "上次更新" in entry[key][1]["source"]
     assert calls == [("owner", forecast.AIR), ("owner", airq.CITY)]
     assert not forecast._wall_inflight and not forecast._wall_cache

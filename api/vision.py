@@ -13,7 +13,7 @@ from starlette.routing import Route
 from api.core import download, json_response, secret
 from modules import ai_report_model as reports, chart_core as charts, vision_service as service
 from modules import vision_transport as transport
-from modules.codec import decode_metar, decode_synop
+from modules.codec import decode_metar, decode_synop, observation_end
 
 
 async def _payload(request):
@@ -53,6 +53,8 @@ def _settle(session, call_id, usage):
         "p_reasoning": int(usage.get("reasoning") or 0),
         "p_total": int(usage.get("total") or 0) if usage else None,
     }
+    if usage.get("_not_submitted") is True:
+        params["p_not_submitted"] = True
     return bool(_rpc(session.admin, "settle_vision_call", params))
 
 
@@ -108,20 +110,31 @@ def _recover(session, *, poll=False, acknowledge=None):
             return {"status": "settling"}
         state.pop("vision_unpaid", None)
 
+    with service.owner_guard(session.uid):
+        return _recover_jobs(session, poll=poll, acknowledge=acknowledge)
+
+
+def _recover_jobs(session, *, poll, acknowledge):
     store = service.JobStore()
+    state = session.state
     try:
-        for job in store.waiting(session.uid):
+        waiting = store.waiting(session.uid)
+        if acknowledge is not None and (not waiting or acknowledge != waiting[0]["call_id"]
+                                        or not service.can_stop_tracking(waiting[0])):
+            raise HTTPException(409, "当前任务状态已更新，请重新核对。")
+        for job in waiting:
             call_id = job["call_id"]
             if job["status"] in service.ACTIVE_STATES and not job.get("acknowledged"):
-                if job.get("response_id"):
-                    if poll and (cfg := _config(job["profile"], for_poll=True)):
-                        job = store.poll(session.uid, call_id, cfg)
-                    if job["status"] in service.ACTIVE_STATES:
-                        return {"status": "running", "profile": job["profile"],
-                                "retry": bool(job.get("last_error")),
-                                "automatic": time.time() - job["created_at"] < service.WAIT_SECONDS}
-                elif acknowledge != call_id:
-                    return {"status": "unknown", "id": call_id, "profile": job["profile"]}
+                if acknowledge == call_id:
+                    job = store.stop_tracking(session.uid, call_id)
+                elif poll and job.get("response_id"):
+                    job = store.poll(session.uid, call_id, _config(job["profile"], for_poll=True))
+                if job["status"] in service.ACTIVE_STATES:
+                    can_stop = service.can_stop_tracking(job)
+                    identified = bool(job.get("response_id"))
+                    return {"status": "running" if identified else "unknown", "profile": job["profile"],
+                            "retry": bool(job.get("last_error")), "automatic": not can_stop,
+                            "canStop": can_stop, "id": call_id if can_stop else None}
             if not job.get("settled"):
                 job["settled"] = _settle(session, call_id, job.get("usage") or {})
             if not job.get("acknowledged"):
@@ -149,7 +162,7 @@ def _status(session, poll=False, acknowledge=None):
     selected = state.get("vision_profile")
     return {
         "profiles": profiles, "profile": selected if selected in profiles else service.DEFAULT_PROFILE,
-        "deepseekImageLimit": charts.DEEPSEEK_IMAGE_TOKEN_LIMIT,
+        "deepseekImageLimit": charts.DEEPSEEK_IMAGE_TOKEN_LIMIT, **service.budget_preview(images),
         "note": state.get("vision_note", ""), "pending": pending, "quota": quota,
         "key": state.setdefault("vision_key", secrets.token_hex(16)),
         "attempts": state.get("vision_attempts", 0), "maxAttempts": charts.MAX_GENERATIONS_PER_SESSION,
@@ -166,6 +179,8 @@ async def status(request):
 
 async def poll(request):
     data = await _payload(request)
+    if data.get("ack") is not None and (not isinstance(data["ack"], str) or data.get("confirmStop") is not True):
+        raise HTTPException(400, "请先确认结束本地追踪及用量处理方式。")
     return json_response(await run_in_threadpool(_status, request.state.session, True, data.get("ack")))
 
 
@@ -227,6 +242,7 @@ async def upload(request):
     if prior and not state.get("vision_frozen") and _matching_sources(images, prior["model"]["source_images"]):
         state["vision_frozen"] = images
     return json_response({"images": state["vision_meta"], "key": state["vision_key"],
+                          **service.budget_preview(images),
                           "estimate": charts.estimate_image_tokens(images), "frozen": bool(state.get("vision_frozen"))})
 
 
@@ -259,23 +275,41 @@ def _generate(session, data):
     if count >= charts.MAX_GENERATIONS_PER_SESSION:
         raise HTTPException(429, "本次会话读图次数已用完。")
     prompt = service.build_prompt(images, note)
-    estimate = charts.estimate_image_tokens(images, profile) + len(prompt.encode("utf-8")) + 800
-    reservation = _rpc(session.client, "begin_vision_call")
+    minimum = service.minimum_budget(images, profile, prompt)
+    quota = _rpc(session.client, "get_vision_quota")
+    if not quota or type(quota.get("tokens_remaining")) is not int or type(quota.get("calls_remaining")) is not int:
+        raise HTTPException(503, "暂时无法核对配额，未请求模型。")
+    if quota["calls_remaining"] <= 0:
+        raise HTTPException(429, "今日读图次数已用完，未请求模型。")
+    if quota["tokens_remaining"] < minimum:
+        raise HTTPException(429, f"本次至少需要 {minimum:,} token，当前可用 {quota['tokens_remaining']:,}。未请求模型，不扣次数。")
+    fingerprint = reports.input_fingerprint(images, note)
+    if cfg["api_format"] != "responses_background":
+        urls = [charts.image_to_data_url(i["data_bytes"], i["mime"]) for i in images]
+    # The read above is a preview. The database must check the same bound
+    # again while holding this user's row lock, before consuming a call.
+    reservation = _rpc(session.client, "begin_vision_call", {"p_min_tokens": minimum})
     allowed, message = charts.quota_allows(reservation)
     if not allowed:
         raise HTTPException(429 if reservation else 503, message)
     call_id = reservation["call_id"]
-    state.update(vision_key=secrets.token_hex(16), vision_profile=profile, vision_note=note,
-                 vision_last=time.time(), vision_attempts=count + 1, vision_notice="")
-    cap = min(charts.quota_budget(reservation, estimate), service.OUTPUT_CAP)
-    fingerprint = reports.input_fingerprint(images, note)
+    cap = service.output_budget(reservation, minimum)
+
+    def stop_before_submission(message):
+        usage = {"total": 0, "_not_submitted": True}
+        if not _settle(session, call_id, usage):
+            state["vision_unpaid"] = (call_id, usage)
+        state["vision_notice"] = message
+        return _status(session)
+
     if cap <= 0:
-        if not _settle(session, call_id, {"total": 0}):
-            state["vision_unpaid"] = (call_id, {"total": 0})
-        state["vision_notice"] = "剩余 token 不足以处理这些图片，本次未请求模型。"
-    elif cfg["api_format"] == "responses_background":
+        return stop_before_submission("预留预算不足以处理这些图片，本次未请求模型。")
+    started = time.time()
+    if cfg["api_format"] == "responses_background":
         try:
             service.JobStore().submit(session.uid, call_id, cfg, prompt, images, cap, fingerprint)
+        except service.SubmissionNotStarted:
+            return stop_before_submission("暂时无法保存任务记录，本次未请求模型。")
         except Exception:
             # A checkpoint can fail after acceptance. Never retry the paid POST.
             state["vision_notice"] = "提交结果待确认，保留预留预算，请核对原任务。"
@@ -283,7 +317,7 @@ def _generate(session, data):
         usage, text, failure = {}, "", ""
         try:
             text = transport.call_vision_llm(
-                prompt, [charts.image_to_data_url(i["data_bytes"], i["mime"]) for i in images],
+                prompt, urls,
                 cfg["api_key"], base_url=cfg["base_url"], model=cfg["model"],
                 max_tokens=cap, usage_out=usage, stream=True, read_timeout=service.WAIT_SECONDS)
         except transport.VisionError as exc:
@@ -297,6 +331,8 @@ def _generate(session, data):
                           "text": text, "usage": usage, "failure_notice": failure,
                           "profile": profile, "model": cfg["model"],
                           "fingerprint": fingerprint, "sources": _sources(images)}, images)
+    state.update(vision_key=secrets.token_hex(16), vision_profile=profile, vision_note=note,
+                 vision_last=started, vision_attempts=count + 1)
     return _status(session)
 
 
@@ -337,19 +373,47 @@ def _decode(data):
     valid = {k: v for k, v in values.items() if v is not None and v != "UNKNOWN"
              and (not isinstance(v, float) or math.isfinite(v))}
     used = {source[k]["index"] for k in valid if k in source}
-    other = [{"index": i + 1, "token": token} for i, token in enumerate(body.split())
+    tokens = body.split()
+    boundary = observation_end(tokens, kind)
+    # NOSIG 保留在核对列表，单独列出其余趋势、备注和地区扩展段。
+    if tokens[boundary:] == ["NOSIG"]:
+        boundary = len(tokens)
+    other = [{"index": i + 1, "token": token} for i, token in enumerate(tokens[:boundary])
              if i not in used and token not in {"METAR", "SPECI", "AAXX", "BBXX"}]
     can_add = not errors and "station_id" in valid and "timestamp" in valid and len(valid) > 2
     return {"id": secrets.token_hex(16), "type": kind, "raw": raw, "reference": reference.isoformat(),
             "values": valid, "sources": source, "unparsed": other, "errors": errors,
-            "canAdd": can_add, "added": False}
+            "extension": " ".join(tokens[boundary:]), "canAdd": can_add, "added": False}
+
+
+def _has_report_key(previous, values):
+    """Compare with the active frame, never with a stale flag from a previous import."""
+    if previous is None or previous.empty or not {"station_id", "timestamp"} <= set(previous):
+        return False
+    from modules.nwp.time_window import beijing_time
+    from modules.observation_validity import pressure_level_mask
+    stamp = beijing_time(values["timestamp"])
+    matches = previous.station_id.eq(values["station_id"]) & previous.timestamp.eq(stamp)
+    return bool((matches & ~pressure_level_mask(previous)).any())
+
+
+def _codec_view(session):
+    result = session.state.get("codec")
+    if not result:
+        return None
+    view = dict(result)
+    added_revision = view.pop("_added_revision", None)
+    view["added"] = added_revision == session.revision and session.df is not None
+    view["duplicate"] = bool(not view["added"] and view["canAdd"]
+                             and _has_report_key(session.df, view["values"]))
+    return view
 
 
 async def codec(request):
     session = request.state.session
     if request.method == "POST":
         session.state["codec"] = _decode(await _payload(request))
-    return json_response({"result": session.state.get("codec")})
+    return json_response({"result": await run_in_threadpool(_codec_view, session)})
 
 
 def _append(session, data):
@@ -357,6 +421,9 @@ def _append(session, data):
     from modules.dataset import canonicalize, inherit_time_basis
     from modules.observation_io import _check_shape
     result = session.state.get("codec")
+    if "expectedRevision" in data and (type(data["expectedRevision"]) is not int
+                                       or data["expectedRevision"] != session.revision):
+        raise HTTPException(409, "当前数据已经变更，请重新核对后追加。")
     if not result or result["id"] != data.get("id") or not result["canAdd"]:
         raise HTTPException(409, "请先核对站点、报文时间与观测值，再追加数据。")
     item = canonicalize(pd.DataFrame([result["values"]]))
@@ -364,9 +431,7 @@ def _append(session, data):
     if previous is not None and not previous.empty:
         if not {"station_id", "timestamp"} <= set(previous):
             raise HTTPException(409, "当前数据缺少站点或时间列，无法核对重复记录。")
-        duplicate = ((previous.station_id == item.station_id.iloc[0]) &
-                     (previous.timestamp == item.timestamp.iloc[0]))
-        if duplicate.any():
+        if _has_report_key(previous, result["values"]):
             raise HTTPException(409, "当前数据中已有同一站点、同一时刻的记录。")
         item = pd.concat([previous, item], ignore_index=True)
         try:
@@ -376,7 +441,7 @@ def _append(session, data):
         item = item.sort_values("timestamp", kind="stable", ignore_index=True)
         inherit_time_basis(item, previous)
     session.adopt(item, (session.source or result["type"]) if previous is not None else result["type"])
-    result["added"] = True
+    result["_added_revision"] = session.revision
     return {"rows": len(item), "added": True}
 
 

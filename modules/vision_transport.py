@@ -294,6 +294,7 @@ def _set_cjk(run, font="Noto Sans SC"):
 def _build_docx(sections, meta, images=None):
     """导出 .docx（学术白底版式）。images 非空时把原图嵌入报告，便于留档。"""
     from docx import Document
+    from docx.image.image import Image as DocxImage
     from docx.shared import Pt, RGBColor, Cm
 
     doc = Document()
@@ -313,14 +314,30 @@ def _build_docx(sections, meta, images=None):
 
     # 原图紧随页头，读图报告不带图会失去留档价值
     # 只可能是 PNG/JPEG：读图管线保证不输出 WebP（python-docx 不支持）
-    for item in (images or []):
+    section = doc.sections[0]
+    max_width = min(Cm(15), section.page_width - section.left_margin - section.right_margin)
+    body_height = section.page_height - section.top_margin - section.bottom_margin
+    for i, item in enumerate(images or []):
         data = item.get("data_bytes")
         if not data:
             continue
         picture = doc.add_paragraph()
         picture.alignment = 1  # 居中
-        picture.add_run().add_picture(io.BytesIO(data), width=Cm(15))
+        picture.paragraph_format.keep_with_next = True
+        picture.paragraph_format.space_after = Pt(3)
+        picture.paragraph_format.line_spacing = 1.0
+        # Keep the original image bytes. Reserve caption space, and room for
+        # the title and metadata on page one. Scale by pixels, ignoring DPI.
+        max_height = body_height - Cm(5.5 if i == 0 else 2.5)
+        source = DocxImage.from_blob(data)
+        scale = min(max_width / source.px_width, max_height / source.px_height)
+        picture.add_run().add_picture(io.BytesIO(data), width=round(source.px_width * scale),
+                                      height=round(source.px_height * scale))
         caption = doc.add_paragraph()
+        caption.alignment = 1
+        caption.paragraph_format.keep_together = True
+        caption.paragraph_format.line_spacing = 1.0
+        caption.paragraph_format.space_before = Pt(0)
         crun = caption.add_run(item.get("name", "上传图片"))
         crun.font.size = Pt(8)
         crun.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)

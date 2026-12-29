@@ -95,8 +95,20 @@ def _record_usage(usage, call_id):
 
 def _generate(cfg, images, note):
     """执行一次读图解析。失败即报错并保留原图，不产出任何替代文本。"""
+    from modules.vision_service import JobStore, build_prompt, minimum_budget, output_budget
+    if st.session_state.get("_pending_vision_usage"):
+        st.error("原任务用量待结算，请先重新打开读图页完成结算。")
+        return
     if cfg.get("api_format") == "responses_background":
         return _start_background_generation(cfg, images, note)
+    if _vision_owner():
+        try:
+            if JobStore().waiting(_vision_owner()):
+                st.error("请先取回原任务或完成结算。")
+                return
+        except (OSError, ValueError):
+            st.error("暂时无法核对原任务，未请求模型。")
+            return
     from db import begin_vision_call
     from modules.ai_narrative import build_report_meta, call_vision_llm
 
@@ -113,7 +125,10 @@ def _generate(cfg, images, note):
         return
 
     # 服务端每日配额：先占后用，避免并发下多个标签同时穿透
-    quota_state = begin_vision_call()
+    prompt = build_prompt(images, note) if cfg.get("profile") else build_chart_prompt(images, note)
+    minimum = minimum_budget(images, cfg.get("profile"), prompt)
+    data_urls = [image_to_data_url(item["data_bytes"], item["mime"]) for item in images]
+    quota_state = begin_vision_call(minimum)
     _uid = (st.session_state.get("auth_user") or {}).get("id") or "anonymous"
     allowed, notice = quota_allows(quota_state, _uid)
     if notice:
@@ -121,19 +136,14 @@ def _generate(cfg, images, note):
     if not allowed:
         return
     # 安全修复（SEC-24）：预算要预留本次图片 prompt 的开销，否则实际总量会超配额。
-    from modules.vision_service import build_prompt
-    prompt = build_prompt(images, note) if cfg.get("profile") else build_chart_prompt(images, note)
-    budget = quota_budget(quota_state, estimate_image_tokens(images, cfg.get("profile")) + len(prompt.encode("utf-8")) + 800)
+    budget = output_budget(quota_state, minimum)
     if cfg.get("output_cap"):
         budget = min(budget, cfg["output_cap"])
     if budget <= 0:
-        _record_usage({"total": 0}, quota_state["call_id"])
+        _record_usage({"total": 0, "_not_submitted": True}, quota_state["call_id"])
         st.warning("今日 token 剩余额度不足以再生成一次，"
                    "请次日再试或联系管理员调整配额。")
         return
-
-    data_urls = [image_to_data_url(item["data_bytes"], item["mime"])
-                 for item in images]
 
     usage = {}
     st.session_state["chart_reader_last_gen"] = time.time()
@@ -237,7 +247,7 @@ def _accept_background_result(store, job):
 def _start_background_generation(cfg, images, note):
     from db import begin_vision_call
     from modules.ai_report_model import freeze_images, input_fingerprint
-    from modules.vision_service import JobStore, build_prompt, OUTPUT_CAP
+    from modules.vision_service import JobStore, build_prompt, minimum_budget, output_budget, SubmissionNotStarted
     owner = _vision_owner()
     if not owner:
         st.error("请登录后再生成读图解析。")
@@ -262,29 +272,37 @@ def _start_background_generation(cfg, images, note):
     if count >= MAX_GENERATIONS_PER_SESSION:
         st.warning("本会话尝试次数已达上限。")
         return
-    quota = begin_vision_call()
+    prompt = build_prompt(images, note)
+    minimum = minimum_budget(images, cfg["profile"], prompt)
+    quota = begin_vision_call(minimum)
     allowed, notice = quota_allows(quota, owner)
     if not allowed:
         st.error(notice)
         return
-    prompt = build_prompt(images, note)
-    cap = min(OUTPUT_CAP, quota_budget(quota, estimate_image_tokens(images) + len(prompt.encode("utf-8")) + 800))
+    cap = output_budget(quota, minimum)
     if cap <= 0:
-        _record_usage({"total": 0}, quota["call_id"])
+        _record_usage({"total": 0, "_not_submitted": True}, quota["call_id"])
         st.warning("今日剩余token额度不足以完成本次解读。")
         return
-    st.session_state["chart_reader_gen_count"] = count + 1
-    st.session_state["chart_reader_last_gen"] = now
     st.session_state["chart_reader_job_notice"] = ""
     st.session_state["chart_reader_job_images"] = freeze_images(images)
     with st.spinner("正在提交读图任务…"):
         try:
             job = store.submit(owner, quota["call_id"], cfg, prompt, images, cap, input_fingerprint(images, note))
+        except SubmissionNotStarted:
+            _record_usage({"total": 0, "_not_submitted": True}, quota["call_id"])
+            st.session_state.pop("chart_reader_job_images", None)
+            st.error("暂时无法保存任务记录，本次未请求模型。")
+            return
         except Exception:
             # A connection or checkpoint error may occur after acceptance. Never release blindly.
+            st.session_state["chart_reader_gen_count"] = count + 1
+            st.session_state["chart_reader_last_gen"] = now
             _record_usage({}, quota["call_id"])
             st.error("任务提交未能确认，本次未自动重发；请先核查原任务及用量。")
             return
+    st.session_state["chart_reader_gen_count"] = count + 1
+    st.session_state["chart_reader_last_gen"] = now
     st.session_state["chart_reader_job_id"] = job["call_id"]
     st.rerun()
 
@@ -292,7 +310,7 @@ def _start_background_generation(cfg, images, note):
 @st.fragment(run_every="4s")
 def _render_background_progress():
     from modules.ai_narrative import resolve_vision_config
-    from modules.vision_service import JobStore, ACTIVE_STATES, WAIT_SECONDS
+    from modules.vision_service import JobStore, ACTIVE_STATES, can_stop_tracking
     call_id = st.session_state.get("chart_reader_job_id")
     if not call_id or not _vision_owner():
         return
@@ -306,16 +324,17 @@ def _render_background_progress():
         st.markdown("#### 解读进度")
         st.caption(job["model"])
         manual = st.button("查看最新进度", key="chart_reader_poll_job", disabled=not job.get("response_id"))
-        age = max(0, time.time() - job["created_at"])
-        if job["status"] in ACTIVE_STATES and job.get("response_id") and (age < WAIT_SECONDS or manual):
-            cfg = resolve_vision_config(profile=job["profile"], for_poll=True)
-            if cfg:
-                job = store.poll(_vision_owner(), call_id, cfg)
+        if job["status"] in ACTIVE_STATES and job.get("response_id") and (not can_stop_tracking(job) or manual):
+            try:
+                cfg = resolve_vision_config(profile=job["profile"], for_poll=True)
+            except ValueError:
+                cfg = None
+            job = store.poll(_vision_owner(), call_id, cfg)
         if job["status"] not in ACTIVE_STATES:
             _accept_background_result(store, job)
             st.rerun()
         if job.get("response_id"):
-            if age < WAIT_SECONDS:
+            if not can_stop_tracking(job):
                 st.info("模型正在解读，完成后自动显示结果。专业图和多图通常需要更长等待。")
             else:
                 st.info("任务仍可在后台继续处理。点击“查看最新进度”取回结果，无需重新生成。")
@@ -323,11 +342,17 @@ def _render_background_progress():
                 st.caption("读取暂未成功，原任务仍保留；后续只查看同一任务。")
         else:
             st.warning("尚未收到任务编号，是否完成和用量均待确认。原预算保留，不会自动重发。")
-            if st.button("结束本次追踪并保留预算", key="chart_reader_ack_unknown"):
-                job = _settle_background_job(store, job)
-                job["acknowledged"] = True
-                store.save(_vision_owner(), job)
-                st.session_state.pop("chart_reader_job_id", None)
+        if can_stop_tracking(job):
+            confirmed = st.checkbox("我了解结束本地追踪无法取消服务商任务，工作台将无法再取回结果。"
+                                    "未知用量按整笔预留预算计入原调用日。",
+                                    key=f"chart_reader_end_confirm_{call_id}")
+            if st.button("结束本地追踪", key="chart_reader_ack_unknown", disabled=not confirmed) and confirmed:
+                try:
+                    job = store.stop_tracking(_vision_owner(), call_id)
+                except (ValueError, OSError):
+                    st.error("原任务状态已更新或暂不可读取，请稍后再试。")
+                    return
+                _accept_background_result(store, job)
                 st.rerun()
 
 
@@ -344,12 +369,15 @@ def render_chart_reader_tab():
         if record_vision_usage(usage, call_id):
             pending.pop(call_id, None)
     st.session_state["_pending_vision_usage"] = pending
-    from modules.vision_service import PROFILES, JobStore, DEFAULT_PROFILE
+    from modules.vision_service import PROFILES, JobStore, DEFAULT_PROFILE, build_prompt, minimum_budget
     selected_profile = st.session_state.get("chart_reader_model_profile", DEFAULT_PROFILE)
     if selected_profile not in PROFILES:
         selected_profile = DEFAULT_PROFILE
         st.session_state["chart_reader_model_profile"] = selected_profile
-    cfg = resolve_vision_config(profile=selected_profile)
+    try:
+        cfg = resolve_vision_config(profile=selected_profile)
+    except ValueError:
+        cfg = None
     if _vision_owner() and not st.session_state.get("chart_reader_job_id"):
         try:
             waiting = JobStore().waiting(_vision_owner())
@@ -424,6 +452,12 @@ def render_chart_reader_tab():
             if quota_line:
                 st.caption(quota_line + " · 每日北京时间 0 点重置")
             daily_blocked = daily_quota_exhausted(quota_state)
+            too_small = False
+            if ok_images and quota_state and not daily_blocked:
+                minimum = minimum_budget(ok_images, selected_profile, build_prompt(ok_images, note))
+                too_small = (quota_state.get("tokens_remaining") or 0) < minimum
+                if too_small:
+                    st.warning(f"本次至少需要 {minimum:,} token，当前额度不足。未请求模型，不扣次数。")
             if not cfg:
                 st.info("读图服务尚未配置。可以准备图片，配置完成后再生成。")
                 with st.expander("服务配置说明"):
@@ -432,7 +466,8 @@ def render_chart_reader_tab():
                 st.warning("今日额度暂不可用；若存在待结算请求，请等待结算完成。")
             if cfg and not quota_state:
                 st.warning("暂时无法核对配额，请稍后重试。")
-            disabled = not cfg or not quota_state or not ok_images or bool(total_error) or daily_blocked or remaining <= 0 or bool(st.session_state.get("chart_reader_job_id"))
+            disabled = (not cfg or not quota_state or not ok_images or bool(total_error) or daily_blocked
+                        or too_small or bool(pending) or remaining <= 0 or bool(st.session_state.get("chart_reader_job_id")))
             st.caption("点击生成后，图片及补充说明将发送至所选模型的服务商。")
             if st.button("生成读图解析", key="chart_reader_generate", type="primary", icon=":material/auto_awesome:",
                          disabled=disabled, width="stretch"):

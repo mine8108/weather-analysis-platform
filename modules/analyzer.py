@@ -7,11 +7,11 @@
 - 空气质量分指数见 ``modules/aqi``（本模块已不再自行计算 AQI）；
 - 报告导出见 ``modules/reporter``。
 
-``multi_factor_coupling`` 与 ``generate_advice`` 目前没有生产调用者（检测结果由
-``app.py`` 顶层汇总后交给报告导出），保留为公开逻辑并由测试覆盖。
+观测结果记录各站实际截止时刻，回顾性影响与面向未来的建议分开生成。
 """
 
 import pandas as pd
+from modules import warn_rules
 from modules.observations import per_station, numeric_series, recent, hourly_totals
 
 from config import (
@@ -98,15 +98,19 @@ def check_high_temperature(df):
                 daily_max.index = pd.to_datetime(daily_max.index)
                 daily_max = daily_max.asfreq("D")  # 缺日中断连续事件
                 consecutive = max_consecutive = 0
-                for hit in (daily_max >= yellow_temp):
+                for day, hit in (daily_max >= yellow_temp).items():
                     consecutive = consecutive + 1 if hit else 0
-                    max_consecutive = max(max_consecutive, consecutive)
+                    if hit and consecutive >= max_consecutive:
+                        max_consecutive = consecutive
+                        streak_end = day
                 if max_consecutive >= need_days:
+                    streak_start = streak_end - pd.Timedelta(days=max_consecutive - 1)
                     warnings_list.append({
                         "type": "高温",
                         "level": "黄色",
                         "level_num": level_label("黄色"),
-                        "detail": f"已连续 {max_consecutive} 天日最高气温≥{yellow_temp}℃",
+                        "detail": (f"{streak_start:%Y-%m-%d} 至 {streak_end:%Y-%m-%d} "
+                                   f"连续 {max_consecutive} 天日最高气温≥{yellow_temp}℃"),
                         "icon": yellow_cfg["icon"],
                     })
 
@@ -146,32 +150,23 @@ def check_cold_wave(df):
         return warnings_list
 
     t_now = float(temps.iloc[-1])
-    t_24h_ago = temps.get(temps.index[-1] - pd.Timedelta(hours=24))
-    t_48h_ago = temps.get(temps.index[-1] - pd.Timedelta(hours=48))
-    drop_24h = None if t_24h_ago is None else float(t_24h_ago) - t_now
-    drop_48h = None if t_48h_ago is None else float(t_48h_ago) - t_now
-    min_temp = float(recent(temps, 24).min())
-
-    custom = current_thresholds().get("cold_wave", {})
-    checks = [
-        ("红色", drop_24h),
-        ("橙色", drop_24h),
-        ("黄色", drop_24h),
-        ("蓝色", drop_48h),
-    ]
-
-    for level, drop in checks:
-        if drop is None:
+    levels = warn_rules.cold_wave_levels(current_thresholds())
+    for level in ("红色", "橙色", "黄色", "蓝色"):
+        cfg = levels[level]
+        hours = COLD_WAVE_WARNING[level]["hours"]
+        before = temps.get(temps.index[-1] - pd.Timedelta(hours=hours))
+        if pd.isna(before):
             continue
-        cfg = COLD_WAVE_WARNING[level]
-        drop_thresh = custom.get(level, {}).get("temp_drop", cfg["temp_drop"])
-        min_thresh = custom.get(level, {}).get("min_temp", cfg["min_temp"])
+        drop = float(before) - t_now
+        min_temp = float(recent(temps, hours).min())
+        drop_thresh = cfg["temp_drop"]
+        min_thresh = cfg["min_temp"]
         if drop >= drop_thresh and min_temp <= min_thresh:
             warnings_list.append({
                 "type": "寒潮",
                 "level": level,
                 "level_num": level_label(level),
-                "detail": (f"降温 {drop:.1f}℃（≥{drop_thresh}℃），"
+                "detail": (f"{hours}h 降温 {drop:.1f}℃（≥{drop_thresh}℃），"
                            f"最低气温 {min_temp:.1f}℃（≤{min_thresh}℃）"),
                 "icon": cfg["icon"],
             })
@@ -191,34 +186,22 @@ def check_gale(df):
     if ws.notna().sum() < 6:
         return warnings_list
 
-    max_recent_24h = recent(ws, 24).max()
-    max_recent_12h = recent(ws, 12).max()
-    max_recent_6h = recent(ws, 6).max()
-
-    level_checks = [
-        ("蓝色", 24, max_recent_24h, GALE_WARNING["蓝色"]["avg_wind"]),
-        ("黄色", 12, max_recent_12h, GALE_WARNING["黄色"]["avg_wind"]),
-        ("橙色", 6, max_recent_6h, GALE_WARNING["橙色"]["avg_wind"]),
-        ("红色", 6, max_recent_6h, GALE_WARNING["红色"]["avg_wind"]),
-    ]
-
-    triggered = None
-    for level, _, actual, threshold in reversed(level_checks):
-        custom_thresh = current_thresholds().get("gale", {}).get(level, threshold)
-        if actual >= custom_thresh:
-            bf, bf_name = get_beaufort_level(actual)
-            triggered = (level, actual, bf, bf_name, custom_thresh)
-            break
-
-    if triggered:
-        level, actual, bf, bf_name, thresh = triggered
+    levels = warn_rules.gale_levels(current_thresholds())
+    for level in ("红色", "橙色", "黄色", "蓝色"):
+        hours = GALE_WARNING[level]["hours"]
+        actual = recent(ws, hours).max()
+        thresh = levels[level]
+        if pd.isna(actual) or actual < thresh:
+            continue
+        bf, bf_name = get_beaufort_level(actual)
         warnings_list.append({
             "type": "大风",
             "level": level,
             "level_num": level_label(level),
-            "detail": f"风速 {actual:.1f} m/s（{bf_name}，{bf}级），≥{thresh} m/s",
+            "detail": f"{hours}h 内最大风速 {actual:.1f} m/s（{bf_name}，{bf}级），≥{thresh} m/s",
             "icon": GALE_WARNING[level]["icon"],
         })
+        break
 
     return warnings_list
 
@@ -238,16 +221,17 @@ def check_fog(df):
     if len(vis) == 0:
         return warnings_list
 
-    min_vis_m = float(recent(vis, 24).min()) * 1000  # 转为米
-
+    levels = warn_rules.fog_levels(current_thresholds())
     for level in ["红色", "橙色", "黄色"]:  # 从高到低检查
-        threshold = current_thresholds().get("fog", {}).get(level, FOG_WARNING[level]["visibility"])
+        hours = FOG_WARNING[level]["hours"]
+        min_vis_m = float(recent(vis, hours).min()) * 1000
+        threshold = levels[level]
         if min_vis_m < threshold:
             warnings_list.append({
                 "type": "大雾",
                 "level": level,
                 "level_num": level_label(level),
-                "detail": f"最低能见度 {min_vis_m:.0f} m（＜{threshold} m）",
+                "detail": f"{hours}h 内最低能见度 {min_vis_m:g} m（＜{threshold} m）",
                 "icon": FOG_WARNING[level]["icon"],
             })
             break
@@ -321,18 +305,19 @@ def check_frost(df):
     if len(temps) == 0:
         return warnings_list
 
-    min_temp = float(recent(temps, 24).min())
-    custom = current_thresholds().get("frost", {})
+    levels = warn_rules.frost_levels(current_thresholds())
 
     for level in ["橙色", "黄色", "蓝色"]:
         cfg = FROST_WARNING[level]
-        threshold = custom.get(level, cfg["ground_temp"])
+        hours = cfg["hours"]
+        min_temp = float(recent(temps, hours).min())
+        threshold = levels[level]
         if min_temp <= threshold:
             warnings_list.append({
                 "type": "霜冻",
                 "level": level,
                 "level_num": level_label(level),
-                "detail": f"最低气温 {min_temp:.1f}℃（≤{threshold}℃，以气温近似地温）",
+                "detail": f"{hours}h 内最低气温 {min_temp:.1f}℃（≤{threshold}℃，以气温近似地温）",
                 "icon": cfg["icon"],
             })
             break
@@ -351,26 +336,11 @@ def check_thunderstorm(df):
     if "weather_code" not in df.columns:
         return []
 
-    codes = pd.to_numeric(df["weather_code"], errors="coerce")
+    codes = numeric_series(df, "weather_code")
     if len(codes.dropna()) < 3:
         return []  # 修复 R-37：与暴雨一致，要求最小样本长度
-    thunder_codes = [95, 96, 97, 99]
-    is_thunder = codes.isin(thunder_codes)
-    # R-14 补齐：检测窗口可在侧边栏调整
-    window_hours = float(current_thresholds().get("thunder", {}).get("hours", 6) or 6)
-
-    if "timestamp" in df.columns:
-        ts = pd.to_datetime(df["timestamp"], errors="coerce")
-        if ts.notna().any():
-            last_ts = ts.max()
-            in_window = ts >= (last_ts - pd.Timedelta(hours=window_hours))
-            has_thunder = bool((is_thunder & in_window).any())
-        else:
-            has_thunder = bool(is_thunder.any())
-    else:
-        has_thunder = bool(codes.dropna().tail(6).isin(thunder_codes).any())
-
-    if not has_thunder:
+    window_hours = warn_rules.thunder_window_hours(current_thresholds())
+    if not recent(codes, window_hours).isin(range(95, 100)).any():
         return []
 
     cfg = THUNDER_WARNING["黄色"]
@@ -398,20 +368,23 @@ def check_haze(df):
     if len(vis) == 0:
         return []
 
-    min_vis = float(recent(vis, 24).min()) * 1000  # 转为米
-    if min_vis < FOG_WARNING["黄色"]["visibility"]:
+    custom = current_thresholds()
+    fog_limit = warn_rules.fog_levels(custom)["黄色"]
+    if recent(vis, FOG_WARNING["黄色"]["hours"]).min() * 1000 < fog_limit:
         return []  # 低于大雾黄色阈值，归入大雾，不重复报霾
 
-    custom = current_thresholds().get("haze", {})
+    levels = warn_rules.haze_levels(custom)
     for level in ["橙色", "黄色"]:
         cfg = HAZE_WARNING[level]
-        threshold = custom.get(level, cfg["visibility"])
+        hours = cfg["hours"]
+        min_vis = float(recent(vis, hours).min()) * 1000
+        threshold = levels[level]
         if min_vis < threshold:
             return [{
                 "type": "霾",
                 "level": level,
                 "level_num": level_label(level),
-                "detail": f"能见度 {min_vis:.0f} m（＜{threshold} m，可能为霾）",
+                "detail": f"{hours}h 内最低能见度 {min_vis:g} m（＜{threshold} m，可能为霾）",
                 "icon": cfg["icon"],
             }]
     return []
@@ -471,14 +444,33 @@ def multi_factor_coupling(df):
     return alerts
 
 
-def generate_advice(warnings_list):
-    """根据检测到的事件生成建议"""
+_OBSERVED_IMPACTS = {
+    "高温": ("增加户外活动的热负荷", "增加作物蒸腾和设施内的热负荷"),
+    "寒潮": ("增加供暖需求，影响户外活动", "增加作物遭受冷害的风险"),
+    "大风": ("影响步行、骑行和高处作业", "造成作物倒伏或棚膜受损"),
+    "暴雨": ("增加低洼路段积水风险", "增加田间积水和土壤渍涝风险"),
+    "大雾": ("缩短道路可视距离", "影响田间机械作业视野"),
+    "霜冻": ("增加近地面结霜的可能性", "增加幼苗和花果受冻的风险"),
+    "雷电": ("增加露天活动风险", "影响露天农事作业"),
+    "霾": ("影响交通能见度", "影响田间作业视野"),
+}
+
+
+def generate_advice(warnings_list, *, observation=False):
+    """观测只解释所选时段的可能影响，预报可使用行动建议。"""
     public_advices = []
     agri_advices = []
 
     for warn in warnings_list:
         w_type = warn["type"]
         level = warn["level"]
+        if observation:
+            if w_type in _OBSERVED_IMPACTS:
+                public, agri = _OBSERVED_IMPACTS[w_type]
+                prefix = f"{warn.get('detail', '')}。该时段的{w_type}条件可能"
+                public_advices.append(f"{prefix}{public}。")
+                agri_advices.append(f"{prefix}{agri}。")
+            continue
 
         if w_type in PUBLIC_ADVICE and level in PUBLIC_ADVICE[w_type]:
             public_advices.append(f"**{w_type}{level}事件** — {PUBLIC_ADVICE[w_type][level]}")

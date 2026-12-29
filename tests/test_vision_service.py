@@ -195,7 +195,7 @@ def test_denied_quota_prevents_any_generation(tmp_path, monkeypatch, images):
     monkeypatch.setattr(svc, "JobStore", lambda: original_store(tmp_path))
     monkeypatch.setattr(st, "session_state", {"auth_user": {"id": "u1"}})
     monkeypatch.setattr(st, "error", Mock())
-    monkeypatch.setattr(db, "begin_vision_call", lambda: None)
+    monkeypatch.setattr(db, "begin_vision_call", lambda min_tokens: None)
     post = Mock(side_effect=AssertionError("No paid request without a reservation"))
     monkeypatch.setattr(requests, "post", post)
     chart_reader._generate(svc.resolve_config("astra"), images, "")
@@ -288,7 +288,7 @@ def test_default_generation_uses_deepseek_without_openai_call(tmp_path, monkeypa
     original_store = svc.JobStore
     monkeypatch.setattr(svc, "JobStore", lambda: original_store(tmp_path))
     monkeypatch.setattr(db, "get_vision_quota", lambda: {"calls_remaining": 10, "tokens_remaining": 80000})
-    monkeypatch.setattr(db, "begin_vision_call", lambda: {"allowed": True, "call_id": "deepseek-ui", "reserved_tokens": 80000})
+    monkeypatch.setattr(db, "begin_vision_call", lambda min_tokens: {"allowed": True, "call_id": "deepseek-ui", "reserved_tokens": 80000})
     settle = Mock(return_value={"ok": True})
     monkeypatch.setattr(db, "record_vision_usage", settle)
     post = Mock(return_value=DeepSeekResponse())
@@ -312,3 +312,58 @@ def test_default_generation_uses_deepseek_without_openai_call(tmp_path, monkeypa
     assert at.session_state["chart_reader_usage_total"]["total"] == 300
     at.run()
     assert post.call_count == 1 and settle.call_count == 1
+
+
+def test_progress_success_resets_consecutive_failures(tmp_path, monkeypatch, images):
+    store = svc.JobStore(tmp_path)
+    cfg = svc.resolve_config("astra")
+    post = Mock(return_value=Response())
+    get = Mock(side_effect=[requests.Timeout(), requests.Timeout(), Response(), requests.Timeout()])
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    store.submit("user", "call", cfg, "prompt", images, 2000, "fp")
+    for failures in (1, 2, 0, 1):
+        job = store.poll("user", "call", cfg)
+        assert job["poll_failures"] == failures and not svc.can_stop_tracking(job)
+    assert get.call_count == 4 and post.call_count == 1
+
+
+def test_legacy_ui_stop_requires_confirmation_and_short_budget_keeps_generation_disabled(tmp_path, monkeypatch, images):
+    import db
+    from streamlit.testing.v1 import AppTest
+    store = svc.JobStore(tmp_path)
+    monkeypatch.setattr(svc, "JobStore", lambda: store)
+    monkeypatch.setattr(db, "get_vision_quota", lambda: {"calls_remaining": 10, "tokens_remaining": 100})
+    settle = Mock(return_value={"ok": True})
+    begin = Mock()
+    monkeypatch.setattr(db, "record_vision_usage", settle)
+    monkeypatch.setattr(db, "begin_vision_call", begin)
+    post = Mock(return_value=Response())
+    get = Mock()
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    job = store.submit("u1", "blocked", svc.resolve_config("astra"), "prompt", images, 2000, "fp")
+    job["created_at"] -= svc.WAIT_SECONDS + 1
+    store.save("u1", job)
+    at = AppTest.from_string("from modules.chart_reader import render_chart_reader_tab\nrender_chart_reader_tab()", default_timeout=30)
+    at.session_state["auth_user"] = {"id": "u1"}
+    at.session_state["chart_reader_images"] = images
+    at.run()
+    assert not at.exception and at.button(key="chart_reader_ack_unknown").disabled
+    at.checkbox(key="chart_reader_end_confirm_blocked").check().run()
+    assert not at.exception and not at.button(key="chart_reader_ack_unknown").disabled
+    at.button(key="chart_reader_ack_unknown").click().run()
+    assert not at.exception and not store.waiting("u1")
+    assert at.button(key="chart_reader_generate").disabled
+    assert any("不扣次数" in x.value for x in at.warning)
+    assert settle.call_args.args == ({}, "blocked")
+    assert post.call_count == settle.call_count == 1 and not get.called and not begin.called
+
+
+def test_legacy_module_reset_preserves_pending_charges_and_countdown():
+    from modules.app_state import reset_tab, TAB_CHART
+    state = {"chart_reader_images": ["old"], "chart_reader_gen_count": 7, "chart_reader_last_gen": 40,
+             "_pending_vision_usage": {"unpaid": {}}, "chart_reader_usage_total": {"total": 10}}
+    reset_tab(state, TAB_CHART)
+    assert state == {"chart_reader_gen_count": 7, "chart_reader_last_gen": 40,
+                     "_pending_vision_usage": {"unpaid": {}}, "chart_reader_usage_total": {"total": 10}}

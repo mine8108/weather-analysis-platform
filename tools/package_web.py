@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = """
     __init__ ai_report_model analysis_service analyzer aqi chart_core chart_theme
     city_catalog city_landmarks codec data_quality dataset design_tokens era5_guide
-    era5_script_pack era5_variables forecast_context gfs_cache manual observation_io observations
+    era5_script_pack era5_variables forecast_context gfs_cache manual observation_io observation_validity observations
     reporter supabase_backend verify vision_service vision_transport visualizer
     warn_rules weather_view_model weather_scenes
     nwp/__init__ nwp/calc nwp/contract nwp/figures nwp/presentation nwp/time_window
@@ -65,7 +65,8 @@ def manifest() -> dict[str, Path]:
     paths = [
         scenes, "assets/landmarks/places.json", *artwork,
         "LICENSE", "runtime.txt", "constraints.txt", "config.py", "utils.py", catalog,
-        "docs/用户使用手册.md", "docs/独立工作台部署与回退.md", "templates/data_template.csv",
+        "docs/用户使用手册.md", "docs/独立工作台部署与回退.md", "docs/云端数据集版本迁移与验收.md",
+        "templates/data_template.csv",
         "modules/ui/weather_frontend/weather.js", "modules/ui/weather_frontend/weather.css",
         *(f"api/{name}.py" for name in API),
         *(f"modules/{name}.py" for name in MODULES),

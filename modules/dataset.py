@@ -20,12 +20,15 @@ from typing import Any
 
 import pandas as pd
 
-from config import FIELD_ALIASES, FIELD_LABELS
+from config import FIELD_ALIASES, FIELD_LABELS, FIELD_RANGES
 
 SCHEMA_VERSION = 2
 LEGACY_VERSION = 1
 HEADER_PREFIX = "#weather_dataset;schema_version="
 TIME_FLAG = "synthetic_time"
+# A normal CSV must remain readable with a single header row in Excel and pandas.
+# Only exports with generated dates need this reserved provenance column.
+CSV_TIME_BASIS = "__weather_time_basis__"
 _TIME_NOTES = {
     "sequence": "日期与小时由行号生成",
     "date": "时间轴含系统补齐的日期",
@@ -45,6 +48,18 @@ def inherit_time_basis(frame, previous):
         frame.attrs[TIME_FLAG] = "mixed"
 
 
+def recover_time_basis(frame):
+    """Restore CSV provenance before parsing. Blanks in a combined file are conservative."""
+    if CSV_TIME_BASIS not in frame:
+        return
+    values = frame.pop(CSV_TIME_BASIS).astype("string").str.strip()
+    flags = set(values.dropna())
+    if not flags <= _TIME_NOTES.keys():
+        raise ColumnConflict(f"{CSV_TIME_BASIS} 是系统时间来源列，请核对字段或将自有字段改名。")
+    frame.attrs[TIME_FLAG] = (next(iter(flags))
+                              if len(flags) == 1 and values.notna().all() else "mixed")
+
+
 # 历史版本迁移时补齐的规范列名。FIELD_ALIASES 已覆盖大部分输入，
 # 这里兜住大小写与下划线变体，以及归一后可能残留的重复列。
 RESIDUAL_ALIASES = {
@@ -55,6 +70,60 @@ RESIDUAL_ALIASES = {
     "wd": "wind_direction", "precip": "precipitation", "rain": "precipitation",
     "time": "timestamp", "datetime": "timestamp", "date": "timestamp",
 }
+
+
+class ColumnConflict(ValueError):
+    """A source column would overwrite a different value after normalization."""
+
+
+UTC_TIME_NAMES = {"time_utc", "datetime_utc", "date_utc", "utc_time", "obs_time_utc"}
+_ALIASES = {str(k).lower(): v for k, v in FIELD_ALIASES.items()}
+_ALIASES.update(RESIDUAL_ALIASES)
+_ALIASES.update(dict.fromkeys(UTC_TIME_NAMES, "timestamp"))
+
+
+def canonical_name(column):
+    name = str(column).strip()
+    return _ALIASES.get(name.lower(), name)
+
+
+def local_timestamps(series, *, utc=False):
+    """Naive UTC-labelled columns use UTC. An explicit zone or offset always wins."""
+    if utc:
+        parsed = pd.to_datetime(series, format="mixed", errors="coerce", utc=True)
+        return parsed.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+    try:
+        parsed = pd.to_datetime(series, errors="coerce", format="mixed")
+        if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+            return parsed.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+        if pd.api.types.is_datetime64_any_dtype(parsed.dtype):
+            return parsed
+    except (ValueError, TypeError):
+        pass
+
+    # Mixed local and zoned records must be converted independently.
+    def local_time(value):
+        try:
+            ts = pd.Timestamp(value)
+            if pd.isna(ts):
+                return pd.NaT
+            return ts.tz_convert("Asia/Shanghai").tz_localize(None) if ts.tzinfo else ts
+        except (ValueError, TypeError, OverflowError):
+            return pd.NaT
+    return pd.to_datetime(series.map(local_time), errors="coerce")
+
+
+def _merge_aliases(left, right, field, sources):
+    overlap = left.notna() & right.notna()
+    if overlap.any():
+        a, b = left[overlap], right[overlap]
+        same = a.eq(b).fillna(False)
+        if field in FIELD_RANGES:
+            same |= pd.to_numeric(a, errors="coerce").eq(pd.to_numeric(b, errors="coerce")).fillna(False)
+        if not same.all():
+            names = "、".join(str(s)[:60] for s in sources[:5])
+            raise ColumnConflict(f"列 {names} 均对应 {field}，但数值冲突。请保留需要的列，或给其他列改名。")
+    return left.combine_first(right)
 
 
 def _unit_of(label: str) -> str:
@@ -82,55 +151,28 @@ def canonicalize(df: pd.DataFrame) -> pd.DataFrame:
 
     1. 去列名首尾空白
     2. 按 FIELD_ALIASES 与 RESIDUAL_ALIASES 映射到标准名
-    3. 消除归一后产生的重复列（保留首次出现的列）
-    4. timestamp 转北京时间无时区 datetime；无时区输入视为北京时间
+    3. 同义列仅合并一致或互补的值，冲突时要求明确选列
+    4. timestamp 转北京时间无时区 datetime；明确标识 UTC 的列按 UTC 读取
     """
     if df is None or not isinstance(df, pd.DataFrame):
         raise TypeError("canonicalize 需要 pandas.DataFrame")
-    out = df.copy()
-    out.columns = [str(c).strip() for c in out.columns]
-
-    mapping = {}
-    for col in out.columns:
-        key = col.lower()
-        if key in {k.lower() for k in RESIDUAL_ALIASES}:
-            for alias, std in RESIDUAL_ALIASES.items():
-                if key == alias.lower():
-                    mapping[col] = std
-                    break
-            continue
-        for alias, std in FIELD_ALIASES.items():
-            if key == alias.lower():
-                mapping[col] = std
-                break
-    if mapping:
-        out = out.rename(columns=mapping)
-    out = out.loc[:, ~out.columns.duplicated()]
-    if "station_id" in out:
-        out["station_id"] = out["station_id"].astype("string")
-
-    if "timestamp" in out.columns:
-        try:
-            parsed = pd.to_datetime(out["timestamp"], errors="coerce", format="mixed")
-            if isinstance(parsed.dtype, pd.DatetimeTZDtype):
-                parsed = parsed.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
-            elif not pd.api.types.is_datetime64_any_dtype(parsed.dtype):
-                raise ValueError("mixed time zones")
-        except (ValueError, TypeError):
-            # 手工追加报文时可能同时含本地无时区值与带 UTC/偏移量的值。
-            def local_time(value):
-                try:
-                    ts = pd.Timestamp(value)
-                    if pd.isna(ts):
-                        return pd.NaT
-                    return ts.tz_convert("Asia/Shanghai").tz_localize(None) if ts.tzinfo else ts
-                except (ValueError, TypeError):
-                    return pd.NaT
-            parsed = pd.to_datetime(out["timestamp"].map(local_time))
-        # 全空结果说明这一列不是时间，保留原值交给下游报错
-        if parsed.notna().any():
-            out["timestamp"] = parsed
-    return out.reset_index(drop=True)
+    out = df.reset_index(drop=True)
+    fields, sources = {}, {}
+    for col, values in out.items():
+        field = canonical_name(col)
+        if field == "station_id":
+            values = values.astype("string").str.strip().replace("", pd.NA)
+        elif field == "timestamp":
+            parsed = local_timestamps(values, utc=str(col).strip().lower() in UTC_TIME_NAMES)
+            if parsed.notna().any():
+                values = parsed
+        sources.setdefault(field, []).append(col)
+        if field in fields:
+            values = _merge_aliases(fields[field], values, field, sources[field])
+        fields[field] = values
+    result = pd.DataFrame(fields, index=out.index)
+    result.attrs = out.attrs.copy()
+    return result
 
 
 @dataclass
@@ -216,6 +258,7 @@ def from_text(text: str, source="") -> Dataset:
         return Dataset(df=pd.DataFrame(), source=source, schema_version=SCHEMA_VERSION)
     columns = pd.read_csv(io.StringIO(body), nrows=0).columns
     df = pd.read_csv(io.StringIO(body), dtype=station_dtypes(columns))
+    recover_time_basis(df)
     dataset = migrate(df, version, source=source)
     header = text.partition("\n")[0]
     if header.startswith(HEADER_PREFIX):

@@ -8,6 +8,7 @@ from plotly.subplots import make_subplots
 
 from modules.chart_theme import apply as apply_theme
 from modules.design_tokens import tokens_for
+from modules.nwp.time_window import calendar_precipitation, daily_precipitation
 from modules.weather_view_model import WEATHER_LABELS
 
 
@@ -42,16 +43,27 @@ def precipitation_windows(frame, hours=12):
     return result
 
 
-def forecast_summary(frame):
+def chart_rain_windows(rain_frame, hours):
+    """Avoid counting the native three-hour segment as missing hourly data."""
+    windows = precipitation_windows(rain_frame, hours)
+    native = numeric_series(rain_frame, "precipitation_3h").notna()
+    if native.any():
+        last_hourly = rain_frame.loc[native, "timestamp"].min() - pd.Timedelta(hours=3)
+        windows = windows.loc[windows["start"] < last_hourly]
+    return windows
+
+
+def forecast_summary(frame, *, rain_frame=None):
     temp = numeric_series(frame, "temperature")
     wind = numeric_series(frame, "wind_speed")
-    rain = numeric_series(frame, "precipitation").where(lambda s: s >= 0)
+    rain_frame = frame if rain_frame is None else rain_frame
+    rain = numeric_series(rain_frame, "precipitation").where(lambda s: s >= 0)
     def extremum(series, high):
         if not series.notna().any():
             return {"value": None, "time": None}
         idx = series.idxmax() if high else series.idxmin()
         return {"value": float(series.loc[idx]), "time": str(frame.loc[idx, "timestamp"])}
-    times = pd.DatetimeIndex(pd.to_datetime(frame["timestamp"]))
+    times = pd.DatetimeIndex(pd.to_datetime(rain_frame["timestamp"]))
     expected = len(pd.date_range(times.min(), times.max(), freq="h")) if len(times) else 0
     return {"maximum": extremum(temp, True), "minimum": extremum(temp, False),
             "wind_maximum": extremum(wind, True), "precipitation": float(rain.sum()) if rain.notna().any() else None,
@@ -59,18 +71,13 @@ def forecast_summary(frame):
             "valid_rain_hours": int(rain.notna().sum()), "hours": expected}
 
 
-def daily_forecasts(frame, full):
+def daily_forecasts(frame, full, *, rain_frame=None):
     """Daily readings use Beijing dates. Do not split native intervals across midnight."""
     rows = []
-    ends = full.timestamp
-    hourly = numeric_series(full, "precipitation").where(lambda s: s >= 0)
-    native = numeric_series(full, "precipitation_3h").where(lambda s: s >= 0)
+    rain = daily_precipitation(calendar_precipitation(frame, full) if rain_frame is None else rain_frame)
     for day, values in frame.groupby(frame.timestamp.dt.normalize()):
-        limit = day + pd.Timedelta(days=1)
-        one = hourly.loc[(ends > day) & (ends <= limit)].dropna()
-        three = native.loc[(ends >= day + pd.Timedelta(hours=3)) & (ends <= limit)].dropna()
-        hours = len(one) + 3 * len(three)
-        total = float(one.sum() + three.sum()) if hours else None
+        hours = int(rain.at[day.date(), "hours"])
+        total = float(rain.at[day.date(), "total"]) if hours else None
         temps = numeric_series(values, "temperature").dropna()
         codes = numeric_series(values, "weather_code").dropna()
         clouds = numeric_series(values, "cloud_cover").where(lambda s: s.between(0, 100)).mean()
@@ -104,7 +111,7 @@ def temperature_changes(hours):
 
 
 def forecast_figure(frame, *, apparent=True, precipitation_hours=12, probability=False, dark=False, context=None,
-                    show_native=True):
+                    show_native=True, rain_frame=None):
     from html import escape
     t = tokens_for(dark)
     context = context or {}
@@ -132,11 +139,10 @@ def forecast_figure(frame, *, apparent=True, precipitation_hours=12, probability
                                     cliponaxis=False, showlegend=False,
                                     marker=dict(size=8, color=color), textfont=dict(color=color, size=12),
                                     hovertemplate=hover_context + f"{extrema_label}气温 %{{y:.1f}} °C<extra></extra>"), row=1, col=1)
-    rain = precipitation_windows(frame, precipitation_hours)
-    native = numeric_series(frame, "precipitation_3h").where(lambda s: s >= 0)
-    if native.notna().any():
-        last_hourly = times[native.notna()].min() - pd.Timedelta(hours=3)
-        rain = rain.loc[rain["start"] < last_hourly]
+    if rain_frame is None:
+        rain_frame = calendar_precipitation(frame, context.get("future_data")) if "future_data" in context else frame
+    rain = chart_rain_windows(rain_frame, precipitation_hours)
+    native = numeric_series(rain_frame, "precipitation_3h").where(lambda s: s >= 0)
     centers = rain["start"] + pd.Timedelta(hours=precipitation_hours / 2)
     custom = [[a.strftime("%m/%d %H:%M"), b.strftime("%m/%d %H:%M"), int(n)]
               for a, b, n in zip(rain["start"], rain["end"], rain["valid_hours"])]
@@ -144,7 +150,7 @@ def forecast_figure(frame, *, apparent=True, precipitation_hours=12, probability
                         width=precipitation_hours * 3600000 * .72, marker_color=t["rain"], customdata=custom,
                         hovertemplate=f"{label} · {source}<br>" + "%{customdata[0]} 至 %{customdata[1]}（UTC+8）<br>%{y:.1f} mm<extra>累计降水</extra>"), row=2, col=1)
     if show_native and native.notna().any():
-        ends = times.loc[native.notna()]
+        ends = rain_frame.loc[native.notna(), "timestamp"]
         starts = ends - pd.Timedelta(hours=3)
         intervals = [[a.strftime("%m/%d %H:%M"), b.strftime("%m/%d %H:%M")] for a, b in zip(starts, ends)]
         fig.add_trace(go.Bar(x=starts + pd.Timedelta(minutes=90), y=native.dropna(), width=2.4 * 3600000,

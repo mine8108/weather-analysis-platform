@@ -7,13 +7,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>气象分析工作台</title>
-  <link rel="preload" href="web/fonts/noto-sans-sc-ui.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="modulepreload" href="web/common.js">
+  <link rel="preload" href="web/fonts/noto-sans-sc-ui.woff2" as="font" type="font/woff2" crossorigin fetchpriority="low">
   <link rel="icon" href="static/weather/brand-cloud.png">
   <link rel="stylesheet" href="web/style.css">
-  <link rel="stylesheet" href="web/observations.css">
-  <link rel="stylesheet" href="web/forecast.css">
-  <link rel="stylesheet" href="web/vision.css">
-  <link rel="stylesheet" href="web/city-wall.css">
+  <template id="view-styles">
+    <link rel="stylesheet" href="web/observations.css" data-module="observations">
+    <link rel="stylesheet" href="web/forecast.css" data-module="forecast">
+    <link rel="stylesheet" href="web/vision.css" data-module="vision">
+  </template>
+  <link rel="stylesheet" href="web/city-wall.css" id="shell-layout">
   <script type="module" src="web/app.js"></script>
 </head>
 <body>

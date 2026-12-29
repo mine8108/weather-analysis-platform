@@ -137,19 +137,20 @@ def test_gate_scripts_have_standalone_runners():
 # ============================================================
 
 def test_no_unverifiable_standard_years_in_user_facing_text():
-    """用户可见文案不得声称无法核实的标准年份。"""
+    """用户可见文案使用配置中的标准名称，不沿用旧版年份。"""
     for rel in ("legacy_app.py", "modules/visualizer.py", "modules/analyzer.py",
                 "modules/nwp_forecast.py", "modules/reporter.py"):
         text = _read(rel)
-        for bad in ("GB 3095-2026", "HJ 633-2026"):
+        for bad in ("GB 3095-2012", "HJ 633-2012", "GB 3095-2026", "HJ 633-2026"):
             assert bad not in text, "%s 含 %s" % (rel, bad)
 
 
 def test_concentration_limit_label_is_honest():
-    """浓度达标限值的标准名不得声称无法核实的年份。"""
-    from config import LIMIT_STANDARD_LABEL
-    assert "2026" not in LIMIT_STANDARD_LABEL
-    assert "GB 3095" in LIMIT_STANDARD_LABEL
+    """浓度日均限值须与实施阶段一致。"""
+    from config import AIR_DAILY_LIMITS, LIMIT_STANDARD_LABEL
+    assert LIMIT_STANDARD_LABEL == "GB 3095—2026 二级日均限值"
+    assert [(day, limits["pm25"]) for day, limits in AIR_DAILY_LIMITS] == [
+        ("2026-03-01", 60), ("2031-01-01", 50)]
 
 
 def test_visualizer_renders_config_labels():

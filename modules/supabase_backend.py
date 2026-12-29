@@ -1,6 +1,8 @@
 """对照 SQL 返回的实际权限，不依赖控制台的默认授权。"""
 import re
 
+SCHEMA_VERSION = "2026-12-29"
+
 RLS_TABLES = ("datasets", "profiles", "invite_codes", "gfs_cache", "vision_usage",
               "admin_audit_log", "schema_version", "outbound_usage", "vision_calls")
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE",
@@ -46,6 +48,8 @@ def selfcheck_problems(report):
     if not isinstance(report, dict):
         return ["安全自检返回值格式错误"]
     problems = []
+    if report.get("schema_version") != SCHEMA_VERSION:
+        problems.append(f"请核对工作台数据库版本，当前代码需要 {SCHEMA_VERSION}。")
     rls = _section(report, "rls")
     grants = _section(report, "table_privileges")
     for table in RLS_TABLES:

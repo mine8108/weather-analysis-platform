@@ -285,8 +285,7 @@ def _compute_cn_aqi(conc):
 
     计算委托 modules.aqi.comprehensive_aqi（单一实现），本函数只做
     「四元组 + 具体色值」的适配：图表侧需要 hex 而非 var()。
-    说明（A 方案）：PM2.5/PM10 国标用 24h 均值，此处以逐时浓度近似代入 24h 限值表，
-    牺牲部分严谨度换取与 GFS 逐时曲线对齐；气态污染物用 1h 表，正确。
+    实时报口径使用逐时浓度，颗粒物采用 24 h 对应断点。
     标准版本见 config.AQI_STANDARD_LABEL。
     """
     result = comprehensive_aqi(conc or {})
@@ -912,7 +911,7 @@ def render_forecast_tab():
         st.session_state["nwp_air_quality_for_analysis"] = aq_df
     st.caption(
         "数据来源：CAMS 全球大气成分预报（Open-Meteo Air Quality API，最长 7 天）。"
-        f"国标等级按 {AQI_STANDARD_LABEL} 计算，PM2.5/PM10 采用逐时近似。"
+        f"按 {AQI_STANDARD_LABEL} 逐时估算 AQI，PM2.5 和 PM10 采用 24 小时对应断点。"
     )
 
     st.write("### 72 小时高温预报面板")

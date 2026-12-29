@@ -80,6 +80,75 @@ def test_process_image_rejects_disguised_non_image():
     assert result["error"]
 
 
+def test_process_image_restricts_decoder_in_both_open_calls():
+    """真实格式白名单必须在每次打开图片时生效，而非只校验上传名称。"""
+    from unittest.mock import patch
+    from modules import chart_core
+
+    raw = _png_bytes(640, 480)
+    with patch.object(chart_core.Image, "open", wraps=Image.open) as opened:
+        result = chart_core.prepare_image(raw, "chart.png")
+    assert result["ok"] is True, result["error"]
+    assert len(opened.call_args_list) == 2
+    for call in opened.call_args_list:
+        assert tuple(call.kwargs["formats"]) == ("PNG", "JPEG", "WEBP")
+
+
+def test_process_image_rejects_disguised_tiff_and_gif():
+    """普通的不支持格式也应在格式识别阶段拒绝，即使伪装为 PNG。"""
+    from modules import chart_core
+
+    for fmt in ("TIFF", "GIF"):
+        buf = io.BytesIO()
+        Image.new("RGB", (330, 220), "white").save(buf, format=fmt)
+        result = chart_core.prepare_image(buf.getvalue(), "disguised.png")
+        assert result["ok"] is False, fmt
+        assert result["data_bytes"] is None, fmt
+        assert "仅支持" in result["error"], fmt
+
+
+def test_process_image_rejects_oversized_pixels_before_verify():
+    """头部给出的像素数超过上限时，不继续完整性校验或重解码。"""
+    from unittest.mock import patch
+    from PIL import PngImagePlugin
+    from modules import chart_core
+
+    raw = _png_bytes(640, 480)
+    with patch.object(chart_core, "MAX_PIXELS", 10000), patch.object(
+        PngImagePlugin.PngImageFile, "verify", side_effect=AssertionError("不应继续校验")
+    ) as verify:
+        result = chart_core.prepare_image(raw, "large.png")
+    assert result["ok"] is False
+    assert "像素" in result["error"]
+    verify.assert_not_called()
+
+
+def test_runtime_does_not_use_pillow_imagemath():
+    """防止运行时新增本次公告涉及的图像运算入口。此检查不替代依赖审计。"""
+    import ast
+    from pathlib import Path
+
+    root = Path(_APP_DIR)
+    paths = list(root.glob("*.py"))
+    for directory in ("modules", "api"):
+        paths.extend((root / directory).rglob("*.py"))
+    disallowed = {"ImageMath", "_imagingmath"}
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.alias):
+                names = set(node.name.split("."))
+            elif isinstance(node, ast.ImportFrom):
+                names = set((node.module or "").split("."))
+            elif isinstance(node, ast.Attribute):
+                names = {node.attr}
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names = set(node.value.split(".")) if node.value.startswith("PIL.") else set()
+            else:
+                continue
+            assert not names & disallowed, f"{path.relative_to(root)}:{node.lineno if hasattr(node, 'lineno') else '?'}"
+
+
 def test_process_image_rejects_low_resolution():
     result = chart_reader.process_image(_png_bytes(120, 100), "tiny.png")
     assert result["ok"] is False

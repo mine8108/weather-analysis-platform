@@ -81,15 +81,31 @@ def _register(admin, credentials, code):
         raise HTTPException(400, "邀请码核销失败，未完成注册。")
 
 
-def _load(session, row):
+def _remember_version(session, row):
+    # Appending rows replaces the in-memory frame and clears dataset_id. Keep
+    # the revision seen at load/save, independent of both that ID and list reads.
+    session.state.setdefault("cloud_base_version", {})[row["id"]] = row["revision"]
+    session.state["dataset_id"] = row["id"]
+
+
+def _load(session, row, *, previous=False):
     from modules.observation_io import _check_shape
+    prefix = "previous_" if previous else ""
+    if previous and row.get("previous_csv_text") is None:
+        raise HTTPException(404, "这份数据还没有上一版。")
+    if type(row.get("revision")) is not int or row["revision"] < 1:
+        raise HTTPException(503, "云端数据版本不可用，请联系管理员核查数据库升级。")
     try:
-        item = dataset.from_text(row["csv_text"], source=row["name"])
+        item = dataset.from_text(row[prefix + "csv_text"], source=row[prefix + "name"])
         _check_shape(item.df)
+    except dataset.ColumnConflict as exc:
+        raise HTTPException(422, str(exc)) from None
     except (ValueError, TypeError, KeyError):
         raise HTTPException(422, "请检查云端文件的格式、版本和数据规模。") from None
     session.adopt(item.df, item.source)
-    session.state["dataset_id"] = row["id"]
+    _remember_version(session, row)
+    if previous:
+        session.state["obs_method"] = (item.source, "已载入云端上一版，仅替换当前工作区。")
 
 
 def _login(body):
@@ -111,7 +127,7 @@ def _login(body):
     session = Session(str(user.id), user.email, client, admin, checked=time.monotonic())
     session.state["metadata"] = dict(user.user_metadata or {})
     try:
-        rows = (client.table("datasets").select("id,name,csv_text").eq("user_id", session.uid)
+        rows = (client.table("datasets").select("id,name,csv_text,revision").eq("user_id", session.uid)
                 .order("updated_at", desc=True).limit(1).execute().data)
         if rows:
             _load(session, rows[0])
@@ -183,7 +199,7 @@ async def account(request):
         s.state["diagnostics"] = (await body_of(request)).get("enabled") is True
     elif path == "/api/reset":
         tab = (await body_of(request)).get("tab")
-        prefixes = {"import": ("obs_", "dataset_id"), "charts": ("_analysis", "_warn", "charts_"),
+        prefixes = {"import": ("obs_", "dataset_id", "cloud_base_version"), "charts": ("_analysis", "_warn", "charts_"),
                     "forecast": ("fc_", "_forecast_", "nwp_", "gfs_cache", "aq_cache", "life_indices"),
                     "vision": ("vision_",), "export": ("report_", "_report", "obs_preview"), "codec": ("codec",)}
         if tab not in prefixes:
@@ -212,45 +228,82 @@ def _id(value):
         raise HTTPException(400, "标识错误。") from None
 
 
+_CONFLICT = "云端版本已变更，未覆盖或删除。请先另存当前工作区，再打开最新版本核对。"
+_SAVE_ERRORS = {
+    "版本冲突": _CONFLICT,
+    "数据集不存在或无权修改": "这份数据已不可用，请另存当前工作区。",
+    "配额不足": "存储空间不足。覆盖会同时保留上一版，请先下载备份并核对可用空间。",
+    "数据集数量已达上限": "云端最多保存 200 份数据集，请先下载备份并整理已保存的数据。",
+}
+
+
 def _cloud(s, action, body):
     if not s.client:
         raise HTTPException(503, "本地离线模式不连接云数据库。")
     sb = s.client
+    bases = s.state.get("cloud_base_version", {})
+    if action == "cloud":
+        items = (sb.table("datasets").select("id,name,updated_at,revision,previous_name")
+                 .eq("user_id", s.uid).order("updated_at", desc=True).execute().data)
+        return {"items": [dict(row, conflict=bases.get(row["id"], row["revision"]) != row["revision"])
+                          for row in items],
+                "selected": s.state.get("dataset_id"), "workspaceRevision": s.revision,
+                "used": sb.rpc("get_storage_usage", {"p_user_id": s.uid}).execute().data,
+                "quota": sb.rpc("get_storage_quota", {"p_user_id": s.uid}).execute().data}
+
+    # Standalone browser tabs can share a session. Reject a write if another tab
+    # has changed the workspace since the user saw the confirmation.
+    if type(body.get("workspaceRevision")) is not int or body["workspaceRevision"] != s.revision:
+        raise HTTPException(409, "工作区已变更或页面已过期，操作已取消。请重新查看当前数据。")
+    row_id = None if action == "save" and body.get("id") is None else _id(body.get("id"))
+    revision = body.get("revision")
+    if row_id is not None:
+        if type(revision) is not int or not 1 <= revision <= 2**53 - 1:
+            raise HTTPException(409, "未指定有效的云端版本，请刷新数据集列表。")
+        if action != "load" and bases.get(row_id, revision) != revision:
+            raise HTTPException(409, _CONFLICT)
     if action == "save":
         name = str(body.get("name") or "").strip()
         if s.df is None or not 1 <= len(name) <= 200:
             raise HTTPException(400, "请选择数据并填写名称。")
-        row_id = _id(body["id"]) if body.get("id") else None
         result = sb.rpc("save_dataset", {"p_name": name, "p_csv": dataset.to_text(s.df),
-                                        "p_dataset_id": row_id}).execute().data
-        if not result or result.get("ok") is not True:
-            raise HTTPException(409, "未能保存，请核对剩余额度、记录归属和数据集数量。")
-        s.state["dataset_id"] = result["id"]
+                                        "p_dataset_id": row_id,
+                                        "p_expected_revision": revision if row_id else None}).execute().data
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            code = result.get("error") if isinstance(result, dict) else None
+            raise HTTPException(409, _SAVE_ERRORS.get(code, "未能保存，请核对配额和云端版本。"))
+        _remember_version(s, result)
+        return {"ok": True, "id": result["id"], "revision": result["revision"]}
     elif action == "load":
-        rows = (sb.table("datasets").select("id,name,csv_text").eq("user_id", s.uid)
-                .eq("id", _id(body.get("id"))).limit(1).execute().data)
+        previous = body.get("previous") is True
+        fields = "id,revision,previous_name,previous_csv_text" if previous else "id,revision,name,csv_text"
+        rows = (sb.table("datasets").select(fields).eq("user_id", s.uid)
+                .eq("id", row_id).eq("revision", revision).limit(1).execute().data)
         if not rows:
-            raise HTTPException(404, "未找到该数据集。")
-        _load(s, rows[0])
+            raise HTTPException(409, "云端版本已更新或删除，请刷新列表后重新选择。")
+        _load(s, rows[0], previous=previous)
     elif action == "delete":
-        row_id = _id(body.get("id"))
-        result = sb.table("datasets").delete().eq("user_id", s.uid).eq("id", row_id).execute()
+        result = (sb.table("datasets").delete().eq("user_id", s.uid).eq("id", row_id)
+                  .eq("revision", revision).select("id").execute())
         if not result.data:
-            raise HTTPException(404, "数据集已不存在。")
+            raise HTTPException(409, "云端版本已更新或删除，本次未删除。请刷新列表后核对。")
+        bases.pop(row_id, None)
         if row_id == s.state.get("dataset_id"):
             s.state.pop("dataset_id", None)
     else:
-        return {"items": sb.table("datasets").select("id,name,updated_at").eq("user_id", s.uid)
-                .order("updated_at", desc=True).execute().data, "selected": s.state.get("dataset_id"),
-                "used": sb.rpc("get_storage_usage", {"p_user_id": s.uid}).execute().data,
-                "quota": sb.rpc("get_storage_quota", {"p_user_id": s.uid}).execute().data}
+        raise HTTPException(404, "未知的数据集操作。")
     return {"ok": True}
 
 
 async def cloud(request):
     action = request.url.path.split("/")[-1]
     body = await body_of(request) if request.method == "POST" else {}
-    return json_response(await run_in_threadpool(_cloud, request.state.session, action, body))
+    try:
+        return json_response(await run_in_threadpool(_cloud, request.state.session, action, body))
+    except Exception as exc:
+        if getattr(exc, "code", None) in {"42703", "42883", "PGRST202", "PGRST204"}:
+            raise HTTPException(503, "云端版本服务尚未就绪，请先下载备份并联系管理员核对数据库升级。") from None
+        raise
 
 
 LIMITS = {"storage_quota_bytes": 102400 * 1048576, "vision_calls_per_day": 200,
